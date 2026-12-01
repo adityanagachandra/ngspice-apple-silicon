@@ -1,26 +1,26 @@
-From 3ebc0c472e6f2755ed3087ca922ec3c6e5fa9c89 Mon Sep 17 00:00:00 2001
-From: Autonomous Engineer <engineer@local>
-Date: Mon, 30 Nov 2026 15:53:11 -0800
-Subject: [PATCH] Optimize ngspice on Apple Silicon: multi-slot Chord-Newton
- KLU reuse, BSIM4 SoA lock-free CSR gather + quiet-device bypass, and KLU
- nrhs=1 fast solve
+From 04356b5d9979303dde70338f12770955dbefcc18 Mon Sep 17 00:00:00 2001
+From: aditya <124629937+adityanagachandra@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:31:21 -0800
+Subject: [PATCH] Optimize ngspice transient simulation: multi-slot
+ exact-residual Chord-Newton KLU reuse, lock-free parallel BSIM4 assembly &
+ quiet-device bypass, and KLU nrhs=1 fast solve
 
 ---
  src/frontend/outitf.c                    |  10 +-
  src/include/ngspice/klu_ext.h            |  27 ++
  src/include/ngspice/smpdefs.h            |   6 +
- src/maths/KLU/SuiteSparse/klu_refactor.c |  20 +-
- src/maths/KLU/SuiteSparse/klu_solve.c    |  93 +++++
- src/maths/KLU/klusmp.c                   | 479 ++++++++++++++++++++++-
+ src/maths/KLU/SuiteSparse/klu_refactor.c |  30 +-
+ src/maths/KLU/SuiteSparse/klu_solve.c    | 103 +++++
+ src/maths/KLU/klusmp.c                   | 489 ++++++++++++++++++++++-
  src/maths/ni/niiter.c                    | 151 ++++++-
  src/misc/misc_time.c                     |  21 +-
- src/spicelib/devices/bsim4/b4cvtest.c    |  64 ++-
- src/spicelib/devices/bsim4/b4ld.c        | 463 +++++++++++++++++++++-
+ src/spicelib/devices/bsim4/b4cvtest.c    |  66 ++-
+ src/spicelib/devices/bsim4/b4ld.c        | 473 +++++++++++++++++++++-
  src/spicelib/devices/bsim4/b4set.c       |   5 +
- src/spicelib/devices/bsim4/b4trunc.c     |  30 ++
+ src/spicelib/devices/bsim4/b4trunc.c     |  32 ++
  src/spicelib/devices/bsim4/bsim4def.h    |   1 +
  src/spicelib/devices/ind/indload.c       |  10 +-
- 14 files changed, 1323 insertions(+), 57 deletions(-)
+ 14 files changed, 1367 insertions(+), 57 deletions(-)
 
 diff --git a/src/frontend/outitf.c b/src/frontend/outitf.c
 index 08f30a2..c39e103 100644
@@ -134,10 +134,24 @@ index f6cf5a2..785e5af 100644
  int SMPnewMatrix( SMPmatrix *, int );
  void SMPdestroy( SMPmatrix *);
 diff --git a/src/maths/KLU/SuiteSparse/klu_refactor.c b/src/maths/KLU/SuiteSparse/klu_refactor.c
-index b288635..13cc524 100644
+index b288635..3fb0b1e 100644
 --- a/src/maths/KLU/SuiteSparse/klu_refactor.c
 +++ b/src/maths/KLU/SuiteSparse/klu_refactor.c
-@@ -119,7 +119,25 @@ int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
+@@ -1,3 +1,13 @@
++#if defined(__GNUC__) || defined(__clang__)
++#define NG_KLU_RESTRICT __restrict__
++#define NG_KLU_LIKELY(x) __builtin_expect(!!(x), 1)
++#elif defined(_MSC_VER)
++#define NG_KLU_RESTRICT __restrict
++#define NG_KLU_LIKELY(x) (x)
++#else
++#define NG_KLU_RESTRICT
++#define NG_KLU_LIKELY(x) (x)
++#endif
+ //------------------------------------------------------------------------------
+ // KLU/Source/klu_refactor: factor another matrix (no pivoting)
+ //------------------------------------------------------------------------------
+@@ -119,7 +129,25 @@ int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
      /* do no scale, or check the input matrix, if scale < 0 */
      if (scale >= 0)
      {
@@ -146,9 +160,9 @@ index b288635..13cc524 100644
 +        if (scale == 2 && n > 0 && Ap != NULL && Ai != NULL && Ax != NULL && Rs != NULL)
 +        {
 +            const Int nz = Ap [n] ;
-+            const Int * __restrict__ Air = Ai ;
-+            const double * __restrict__ Axr = Ax ;
-+            double * __restrict__ Rsr = Rs ;
++            const Int * NG_KLU_RESTRICT Air = Ai ;
++            const double * NG_KLU_RESTRICT Axr = Ax ;
++            double * NG_KLU_RESTRICT Rsr = Rs ;
 +            for (i = 0 ; i < n ; i++) Rsr [i] = 0.0 ;
 +            for (p = 0 ; p < nz ; p++) {
 +                Int row = Air [p] ;
@@ -165,37 +179,51 @@ index b288635..13cc524 100644
          {
              return (FALSE) ;
 diff --git a/src/maths/KLU/SuiteSparse/klu_solve.c b/src/maths/KLU/SuiteSparse/klu_solve.c
-index d090402..090ef64 100644
+index d090402..c5318d3 100644
 --- a/src/maths/KLU/SuiteSparse/klu_solve.c
 +++ b/src/maths/KLU/SuiteSparse/klu_solve.c
-@@ -87,6 +87,99 @@ int KLU_solve
+@@ -1,3 +1,13 @@
++#if defined(__GNUC__) || defined(__clang__)
++#define NG_KLU_RESTRICT __restrict__
++#define NG_KLU_LIKELY(x) __builtin_expect(!!(x), 1)
++#elif defined(_MSC_VER)
++#define NG_KLU_RESTRICT __restrict
++#define NG_KLU_LIKELY(x) (x)
++#else
++#define NG_KLU_RESTRICT
++#define NG_KLU_LIKELY(x) (x)
++#endif
+ //------------------------------------------------------------------------------
+ // KLU/Source/klu_solve: solve x=A\b using the KLU factorization
+ //------------------------------------------------------------------------------
+@@ -87,6 +97,99 @@ int KLU_solve
  
      ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
  
 +#ifndef COMPLEX
 +    /* Fast path: real nrhs == 1 (inlined L/U triangular solve + zero-skip, bit-exact) */
-+    if (__builtin_expect (nrhs == 1, 1))
++    if (NG_KLU_LIKELY (nrhs == 1))
 +    {
-+        double * __restrict__ Xr = (double *) X ;
-+        double * __restrict__ Br = B ;
-+        const Int * __restrict__ Pnumr = Pnum ;
-+        const Int * __restrict__ Qr = Q ;
-+        const Int * __restrict__ Rr = R ;
-+        const Int * __restrict__ Offpr = Offp ;
-+        const Int * __restrict__ Offir = Offi ;
-+        const double * __restrict__ Offxr = (const double *) Offx ;
-+        const double * __restrict__ Udiagr = (const double *) Udiag ;
-+        const Int * __restrict__ Lipr = Lip ;
-+        const Int * __restrict__ Llenr = Llen ;
-+        const Int * __restrict__ Uipr = Uip ;
-+        const Int * __restrict__ Ulenr = Ulen ;
++        double * NG_KLU_RESTRICT Xr = (double *) X ;
++        double * NG_KLU_RESTRICT Br = B ;
++        const Int * NG_KLU_RESTRICT Pnumr = Pnum ;
++        const Int * NG_KLU_RESTRICT Qr = Q ;
++        const Int * NG_KLU_RESTRICT Rr = R ;
++        const Int * NG_KLU_RESTRICT Offpr = Offp ;
++        const Int * NG_KLU_RESTRICT Offir = Offi ;
++        const double * NG_KLU_RESTRICT Offxr = (const double *) Offx ;
++        const double * NG_KLU_RESTRICT Udiagr = (const double *) Udiag ;
++        const Int * NG_KLU_RESTRICT Lipr = Lip ;
++        const Int * NG_KLU_RESTRICT Llenr = Llen ;
++        const Int * NG_KLU_RESTRICT Uipr = Uip ;
++        const Int * NG_KLU_RESTRICT Ulenr = Ulen ;
 +
 +        if (Rs == NULL) {
 +            for (k = 0 ; k < n ; k++) {
 +                Xr [k] = Br [Pnumr [k]] ;
 +            }
 +        } else {
-+            const double * __restrict__ Rsr = Rs ;
++            const double * NG_KLU_RESTRICT Rsr = Rs ;
 +            for (k = 0 ; k < n ; k++) {
 +                i = Pnumr [k] ;
 +                Xr [k] = Br [i] / Rsr [k] ;
@@ -210,12 +238,12 @@ index d090402..090ef64 100644
 +                Xr [k1] /= Udiagr [k1] ;
 +            } else {
 +                Unit *LU = LUbx [block] ;
-+                double * __restrict__ Xb = Xr + k1 ;
-+                const Int * __restrict__ Lipb = Lipr + k1 ;
-+                const Int * __restrict__ Llenb = Llenr + k1 ;
-+                const Int * __restrict__ Uipb = Uipr + k1 ;
-+                const Int * __restrict__ Ulenb = Ulenr + k1 ;
-+                const double * __restrict__ Udb = Udiagr + k1 ;
++                double * NG_KLU_RESTRICT Xb = Xr + k1 ;
++                const Int * NG_KLU_RESTRICT Lipb = Lipr + k1 ;
++                const Int * NG_KLU_RESTRICT Llenb = Llenr + k1 ;
++                const Int * NG_KLU_RESTRICT Uipb = Uipr + k1 ;
++                const Int * NG_KLU_RESTRICT Ulenb = Ulenr + k1 ;
++                const double * NG_KLU_RESTRICT Udb = Udiagr + k1 ;
 +
 +                /* Inlined L solve with zero-skip */
 +                for (k = 0 ; k < nk ; k++) {
@@ -269,10 +297,23 @@ index d090402..090ef64 100644
      /* solve in chunks of 4 columns at a time */
      /* ---------------------------------------------------------------------- */
 diff --git a/src/maths/KLU/klusmp.c b/src/maths/KLU/klusmp.c
-index 1e3d0be..9e54150 100644
+index 1e3d0be..e265550 100644
 --- a/src/maths/KLU/klusmp.c
 +++ b/src/maths/KLU/klusmp.c
-@@ -4,6 +4,11 @@
+@@ -1,9 +1,24 @@
++#if defined(__GNUC__) || defined(__clang__)
++#define NG_KLU_RESTRICT __restrict__
++#define NG_KLU_LIKELY(x) __builtin_expect(!!(x), 1)
++#elif defined(_MSC_VER)
++#define NG_KLU_RESTRICT __restrict
++#define NG_KLU_LIKELY(x) (x)
++#else
++#define NG_KLU_RESTRICT
++#define NG_KLU_LIKELY(x) (x)
++#endif
+ /* KLU to SMP Interface
+  * Francesco Lannutti
+  * July 2020
  */
  
  #include "ngspice/config.h"
@@ -284,7 +325,7 @@ index 1e3d0be..9e54150 100644
  #include <assert.h>
  #include <stdio.h>
  #include <math.h>
-@@ -559,6 +564,384 @@ SMPcLUfac (SMPmatrix *Matrix, double PivTol)
+@@ -559,6 +574,384 @@ SMPcLUfac (SMPmatrix *Matrix, double PivTol)
      }
  }
  
@@ -584,8 +625,8 @@ index 1e3d0be..9e54150 100644
 +
 +    if (km->KLUidentityMap == 1) {
 +        /* Zero-copy in-place exact residual correction & solve on RHS+1 */
-+        double * __restrict__ rhs1 = RHS + 1 ;
-+        const double * __restrict__ x1 = RHSold + 1 ;
++        double * NG_KLU_RESTRICT rhs1 = RHS + 1 ;
++        const double * NG_KLU_RESTRICT x1 = RHSold + 1 ;
 +        for (col = 0 ; col < N ; col++) {
 +            if (!dirty [col])
 +                continue ;
@@ -669,7 +710,7 @@ index 1e3d0be..9e54150 100644
  /*
   * SMPluFac()
   */
-@@ -578,12 +961,36 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
+@@ -578,12 +971,36 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
            return 0 ;
          }
  
@@ -710,7 +751,7 @@ index 1e3d0be..9e54150 100644
  
          if (ret == 0)
          {
-@@ -704,7 +1111,15 @@ SMPcReorder (SMPmatrix *Matrix, double PivTol, double PivRel, int *NumSwaps)
+@@ -704,7 +1121,15 @@ SMPcReorder (SMPmatrix *Matrix, double PivTol, double PivRel, int *NumSwaps)
          Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
  
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
@@ -727,7 +768,7 @@ index 1e3d0be..9e54150 100644
          }
          Matrix->SMPkluMatrix->KLUmatrixNumeric = klu_z_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
                                                                 Matrix->SMPkluMatrix->KLUmatrixAxComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
-@@ -793,8 +1208,21 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
+@@ -793,8 +1218,21 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
                  fprintf (stderr, "Error (Factor): KLUnumeric object is NULL. A problem occurred\n") ;
                  fprintf (stderr, "Error (Factor): KLUsymbolic object is NULL. A problem occurred\n") ;
              }
@@ -749,7 +790,7 @@ index 1e3d0be..9e54150 100644
              return 0 ;
          }
      } else {
-@@ -969,14 +1397,33 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
+@@ -969,14 +1407,33 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
            return ;
          }
  
@@ -771,7 +812,7 @@ index 1e3d0be..9e54150 100644
 +            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int)N, 1,
 +                             RHS + 1, km->KLUmatrixCommon) ;
 +            RHS [0] = 0.0 ;
-+            if (__builtin_expect (ret != 0, 1))
++            if (NG_KLU_LIKELY (ret != 0))
 +                return ;
 +        }
 +
@@ -788,7 +829,7 @@ index 1e3d0be..9e54150 100644
  
          if (ret == 0)
          {
-@@ -1122,6 +1569,18 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
+@@ -1122,6 +1579,18 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
          /* Allocate KLU data structures */
          Matrix->SMPkluMatrix->KLUmatrixN = (unsigned int)size ;
          Matrix->SMPkluMatrix->KLUmatrixTrashCOO = (double *) malloc (2 * sizeof (double)) ;
@@ -1038,7 +1079,7 @@ index cc986f4..e189743 100644
      return(omp_get_wtime() - timebegin.secs);
  #elif defined(HAVE_QUERYPERFORMANCECOUNTER)
 diff --git a/src/spicelib/devices/bsim4/b4cvtest.c b/src/spicelib/devices/bsim4/b4cvtest.c
-index 7ca6856..e45a8c0 100644
+index 7ca6856..776917c 100644
 --- a/src/spicelib/devices/bsim4/b4cvtest.c
 +++ b/src/spicelib/devices/bsim4/b4cvtest.c
 @@ -32,13 +32,10 @@ standard can be found at: http://www.si2.org/cmc
@@ -1087,7 +1128,7 @@ index 7ca6856..e45a8c0 100644
                    }
  
                    Ibtot = here->BSIM4cbs + here->BSIM4cbd
-@@ -198,11 +190,49 @@ double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
+@@ -198,11 +190,51 @@ double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
                    tol6 = ckt->CKTreltol * MAX(fabs(cbhat),
                    fabs(Ibtot)) + ckt->CKTabstol;
                    if (fabs(cbhat - Ibtot) > tol6)
@@ -1119,7 +1160,9 @@ index 7ca6856..e45a8c0 100644
 +                continue;
 +            BSIM4instance *here = InstArray[idx];
 +            if (idx + 2 < InstCount)
++                #if defined(__GNUC__) || defined(__clang__)
 +                __builtin_prefetch(InstArray[idx + 2], 0, 1);
++#endif
 +            if (BSIM4convTestInst(here, BSIM4modPtr(here), ckt)) {
 +                noncon = 1;
 +            }
@@ -1141,14 +1184,22 @@ index 7ca6856..e45a8c0 100644
      return(OK);
  }
 diff --git a/src/spicelib/devices/bsim4/b4ld.c b/src/spicelib/devices/bsim4/b4ld.c
-index 87aad29..6a10d73 100644
+index 87aad29..2e90dea 100644
 --- a/src/spicelib/devices/bsim4/b4ld.c
 +++ b/src/spicelib/devices/bsim4/b4ld.c
-@@ -30,6 +30,300 @@ standard can be found at: http://www.si2.org/cmc
+@@ -30,6 +30,308 @@ standard can be found at: http://www.si2.org/cmc
  #include "ngspice/sperror.h"
  #include "ngspice/devdefs.h"
  #include "ngspice/suffix.h"
 +#include <stdint.h>
++#if defined(__GNUC__) || defined(__clang__)
++#define BSIM4_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#define BSIM4_PREFETCH(ptr) __builtin_prefetch((ptr), 0, 1)
++#else
++#define BSIM4_UNLIKELY(x) (x)
++#define BSIM4_PREFETCH(ptr) ((void)0)
++#endif
++
 +#include <string.h>
 +#ifdef USE_OMP
 +#include <omp.h>
@@ -1156,7 +1207,7 @@ index 87aad29..6a10d73 100644
 +
 +/* Inlined IEEE-754 FP64 exp/log (< 2 ULP accuracy, zero DYLD-STUB PLT overhead) */
 +static inline double bsim4_fast_exp(double x) {
-+    if (__builtin_expect(!(x > -700.0 && x < 700.0), 0))
++    if (BSIM4_UNLIKELY(!(x > -700.0 && x < 700.0)))
 +        return exp(x);
 +    const double inv_ln2 = 1.44269504088896340736;
 +    const double ln2_hi  = 6.93147180369123816490e-01;
@@ -1182,7 +1233,7 @@ index 87aad29..6a10d73 100644
 +}
 +
 +static inline double bsim4_fast_log(double x) {
-+    if (__builtin_expect(!(x > 2.2250738585072014e-308 && x < 1.7976931348623157e+308), 0))
++    if (BSIM4_UNLIKELY(!(x > 2.2250738585072014e-308 && x < 1.7976931348623157e+308)))
 +        return log(x);
 +    uint64_t bits;
 +    memcpy(&bits, &x, sizeof(bits));
@@ -1445,7 +1496,7 @@ index 87aad29..6a10d73 100644
  
  #define MAX_EXPL 2.688117142e+43
  #define MIN_EXPL 3.720075976e-44
-@@ -60,7 +354,7 @@ standard can be found at: http://www.si2.org/cmc
+@@ -60,7 +362,7 @@ standard can be found at: http://www.si2.org/cmc
      }
  
  #ifdef USE_OMP
@@ -1454,7 +1505,7 @@ index 87aad29..6a10d73 100644
  void BSIM4LoadRhsMat(GENmodel *inModel, CKTcircuit *ckt);
  #endif
  
-@@ -72,16 +366,114 @@ GENmodel *inModel,
+@@ -72,16 +374,116 @@ GENmodel *inModel,
  CKTcircuit *ckt)
  {
  #ifdef USE_OMP
@@ -1465,6 +1516,7 @@ index 87aad29..6a10d73 100644
 -    InstArray = model->BSIM4InstanceArray;
 +    int InstCount = model->BSIM4InstCount;
 +    BSIM4instance **InstArray = model->BSIM4InstanceArray;
++#ifdef KLU
 +    BSIM4StampPlanData *pl = bsim4_get_or_build_plan(model, ckt);
 +
 +    if (pl != NULL) {
@@ -1490,8 +1542,8 @@ index 87aad29..6a10d73 100644
 +            for (idx = 0; idx < InstCount; idx++) {
 +                if (idx + 2 < InstCount) {
 +                    BSIM4instance *pf = InstArray[idx + 2];
-+                    __builtin_prefetch(pf, 0, 1);
-+                    __builtin_prefetch(pf->pParam, 0, 1);
++                    BSIM4_PREFETCH(pf);
++                    BSIM4_PREFETCH(pf->pParam);
 +                }
 +                BSIM4instance *h = InstArray[idx];
 +                if (do_bypass) {
@@ -1522,7 +1574,9 @@ index 87aad29..6a10d73 100644
 +#pragma omp atomic write
 +                error = local_err;
 +            }
-+
+ 
+-#pragma omp parallel for
+-    for (idx = 0; idx < model->BSIM4InstCount; idx++) {
 +            /* Lock-free cache-line-partitioned CSR gather into KLUmatrixAx & CKTrhs */
 +            int tid = omp_get_thread_num();
 +            uint32_t u, u_start = pl->mat_bstart[tid], u_end = pl->mat_bstart[tid + 1];
@@ -1563,9 +1617,8 @@ index 87aad29..6a10d73 100644
 +        }
 +        return error;
 +    }
- 
--#pragma omp parallel for
--    for (idx = 0; idx < model->BSIM4InstCount; idx++) {
++#endif
++
 +    int idx;
 +#pragma omp parallel for schedule(static)
 +    for (idx = 0; idx < InstCount; idx++) {
@@ -1575,7 +1628,7 @@ index 87aad29..6a10d73 100644
          if (local_error)
              error = local_error;
      }
-@@ -91,7 +483,7 @@ CKTcircuit *ckt)
+@@ -91,7 +493,7 @@ CKTcircuit *ckt)
      return error;
  }
  
@@ -1584,7 +1637,7 @@ index 87aad29..6a10d73 100644
  BSIM4model *model = BSIM4modPtr(here);
  #else
  BSIM4model *model = (BSIM4model*)inModel;
-@@ -4928,6 +5320,7 @@ line900:
+@@ -4928,6 +5330,7 @@ line900:
             mult_q = here->BSIM4mult_q * here->BSIM4m;
             
  #ifdef USE_OMP
@@ -1592,7 +1645,7 @@ index 87aad29..6a10d73 100644
         here->BSIM4rhsdPrime = (mult_i * (ceqjd - ceqbd + ceqgdtot
                              - ceqdrn + Idtoteq) - mult_q * ceqqd);
         here->BSIM4rhsgPrime = mult_q * ceqqg - mult_i * (ceqgcrg - Igtoteq);
-@@ -4958,6 +5351,7 @@ line900:
+@@ -4958,6 +5361,7 @@ line900:
  
          if (here->BSIM4trnqsMod)
             here->BSIM4rhsq = m * (cqcheq - cqdef);
@@ -1600,7 +1653,7 @@ index 87aad29..6a10d73 100644
  #else
             (*(ckt->CKTrhs + here->BSIM4dNodePrime) += (mult_i * (ceqjd - ceqbd + ceqgdtot
                                                      - ceqdrn + Idtoteq) - mult_q * ceqqd));
-@@ -5014,6 +5408,59 @@ line900:
+@@ -5014,6 +5418,59 @@ line900:
             T1 = qdef * here->BSIM4gtau;
  
  #ifdef USE_OMP
@@ -1691,10 +1744,10 @@ index 7cd48e3..9c8f488 100644
  #endif
  
 diff --git a/src/spicelib/devices/bsim4/b4trunc.c b/src/spicelib/devices/bsim4/b4trunc.c
-index b9533ed..0a88c04 100644
+index b9533ed..3094deb 100644
 --- a/src/spicelib/devices/bsim4/b4trunc.c
 +++ b/src/spicelib/devices/bsim4/b4trunc.c
-@@ -41,6 +41,36 @@ BSIM4instance *here;
+@@ -41,6 +41,38 @@ BSIM4instance *here;
      double debugtemp;
  #endif /* STEPDEBUG */
  
@@ -1708,7 +1761,9 @@ index b9533ed..0a88c04 100644
 +        for (idx = 0; idx < InstCount; idx++) {
 +            BSIM4instance *inst = InstArray[idx];
 +            if (idx + 2 < InstCount)
++                #if defined(__GNUC__) || defined(__clang__)
 +                __builtin_prefetch(InstArray[idx + 2], 0, 1);
++#endif
 +            double localStep = minStep;
 +            CKTterr(inst->BSIM4qb, ckt, &localStep);
 +            CKTterr(inst->BSIM4qg, ckt, &localStep);
@@ -1744,7 +1799,7 @@ index a366379..f1c4795 100644
  
      /* Flags */
 diff --git a/src/spicelib/devices/ind/indload.c b/src/spicelib/devices/ind/indload.c
-index 807ac80..6fbf25a 100644
+index 807ac80..5644a5b 100644
 --- a/src/spicelib/devices/ind/indload.c
 +++ b/src/spicelib/devices/ind/indload.c
 @@ -49,7 +49,10 @@ INDload(GENmodel *inModel, CKTcircuit *ckt)
@@ -1753,7 +1808,7 @@ index 807ac80..6fbf25a 100644
      }
 -    ktype = CKTtypelook("mutual");
 +    static int cached_ktype = -2;
-+    if (__builtin_expect(cached_ktype == -2, 0))
++    if (cached_ktype == -2)
 +        cached_ktype = CKTtypelook("mutual");
 +    ktype = cached_ktype;
      mutmodel = (MUTmodel *)(ckt->CKThead[ktype]);
@@ -1765,7 +1820,7 @@ index 807ac80..6fbf25a 100644
      }
 -    itype = CKTtypelook("Inductor");
 +    static int cached_itype = -2;
-+    if (__builtin_expect(cached_itype == -2, 0))
++    if (cached_itype == -2)
 +        cached_itype = CKTtypelook("Inductor");
 +    itype = cached_itype;
      model = (INDmodel *)(ckt->CKThead[itype]);
