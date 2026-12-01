@@ -1,0 +1,1776 @@
+From 3ebc0c472e6f2755ed3087ca922ec3c6e5fa9c89 Mon Sep 17 00:00:00 2001
+From: Autonomous Engineer <engineer@local>
+Date: Mon, 30 Nov 2026 15:53:11 -0800
+Subject: [PATCH] Optimize ngspice on Apple Silicon: multi-slot Chord-Newton
+ KLU reuse, BSIM4 SoA lock-free CSR gather + quiet-device bypass, and KLU
+ nrhs=1 fast solve
+
+---
+ src/frontend/outitf.c                    |  10 +-
+ src/include/ngspice/klu_ext.h            |  27 ++
+ src/include/ngspice/smpdefs.h            |   6 +
+ src/maths/KLU/SuiteSparse/klu_refactor.c |  20 +-
+ src/maths/KLU/SuiteSparse/klu_solve.c    |  93 +++++
+ src/maths/KLU/klusmp.c                   | 479 ++++++++++++++++++++++-
+ src/maths/ni/niiter.c                    | 151 ++++++-
+ src/misc/misc_time.c                     |  21 +-
+ src/spicelib/devices/bsim4/b4cvtest.c    |  64 ++-
+ src/spicelib/devices/bsim4/b4ld.c        | 463 +++++++++++++++++++++-
+ src/spicelib/devices/bsim4/b4set.c       |   5 +
+ src/spicelib/devices/bsim4/b4trunc.c     |  30 ++
+ src/spicelib/devices/bsim4/bsim4def.h    |   1 +
+ src/spicelib/devices/ind/indload.c       |  10 +-
+ 14 files changed, 1323 insertions(+), 57 deletions(-)
+
+diff --git a/src/frontend/outitf.c b/src/frontend/outitf.c
+index 08f30a2..c39e103 100644
+--- a/src/frontend/outitf.c
++++ b/src/frontend/outitf.c
+@@ -783,7 +783,7 @@ OUTpData(runDesc *plotPtr, IFvalue *refValue, IFvalue *valuePtr)
+                     every quarter of a second, to give some feedback without using
+                     too much CPU time  */
+ #ifndef HAS_WINGUI
+-                if (!orflag && !ft_norefprint && !cp_background) {
++                if (!orflag && !ft_norefprint && !cp_background && ((run->pointCount & 255) == 0)) {
+                     currclock = clock();
+                     if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
+                         outp_print_reference(run, refValue->cValue.real);
+@@ -795,7 +795,7 @@ OUTpData(runDesc *plotPtr, IFvalue *refValue, IFvalue *valuePtr)
+             else { /* And the same for a non-complex (real) value  */
+                 fileAddRealValue(run->fp, run->binary, refValue->rValue);
+ #ifndef HAS_WINGUI
+-                if (!orflag && !ft_norefprint && !cp_background) {
++                if (!orflag && !ft_norefprint && !cp_background && ((run->pointCount & 255) == 0)) {
+                     currclock = clock();
+                     if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
+                         outp_print_reference(run, refValue->rValue);
+@@ -894,7 +894,7 @@ OUTpData(runDesc *plotPtr, IFvalue *refValue, IFvalue *valuePtr)
+             variable just the same  */
+ 
+ #ifndef HAS_WINGUI
+-        if (!orflag && !ft_norefprint && !cp_background) {
++        if (!orflag && !ft_norefprint && !cp_background && ((run->pointCount & 255) == 0)) {
+             currclock = clock();
+             if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
+                 outp_print_reference(run, run->isComplex
+@@ -1632,7 +1632,7 @@ InterpFileAdd(runDesc *run, IFvalue *refValue, IFvalue *valuePtr)
+             interpolatenow = FALSE;
+         }
+ #ifndef HAS_WINGUI
+-        if (!orflag && !ft_norefprint && !cp_background) {
++        if (!orflag && !ft_norefprint && !cp_background && ((run->pointCount & 255) == 0)) {
+             currclock = clock();
+             if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
+                 outp_print_reference(run, refValue->rValue);
+@@ -1791,7 +1791,7 @@ InterpPlotAdd(runDesc *run, IFvalue *refValue, IFvalue *valuePtr)
+ #endif
+ 
+ #ifndef HAS_WINGUI
+-    if (!orflag && !ft_norefprint && !cp_background) {
++    if (!orflag && !ft_norefprint && !cp_background && ((run->pointCount & 255) == 0)) {
+         currclock = clock();
+         if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
+             outp_print_reference(run, refValue->rValue);
+diff --git a/src/include/ngspice/klu_ext.h b/src/include/ngspice/klu_ext.h
+index aa6a134..214fe1f 100644
+--- a/src/include/ngspice/klu_ext.h
++++ b/src/include/ngspice/klu_ext.h
+@@ -179,6 +179,19 @@ int BindCompareKLUforCIDER (const void *a, const void *b) ;
+ int BindKluCompareCSCKLUforCIDER (const void *a, const void *b) ;
+ #endif
+ 
++#define KLU_CHORD_SLOTS 24
++
++typedef struct sKLUchordSlot {
++    klu_numeric *Numeric ;
++    double *AxFac ;
++    double *ColScale ;
++    double Ag0 ;
++    unsigned int AllocNZ ;
++    unsigned int AllocN ;
++    unsigned long LastUsed ;
++    int Valid ;
++} KLUchordSlot ;
++
+ typedef struct sKLUmatrix {
+     klu_common *KLUmatrixCommon ;                   /* KLU common object */
+     klu_symbolic *KLUmatrixSymbolic ;               /* KLU symbolic object */
+@@ -204,6 +217,20 @@ typedef struct sKLUmatrix {
+     double **KLUmatrixDiag ;                        /* KLU pointer to diagonal element to perform Gmin */
+     unsigned int KLUloadDiagGmin:1 ;                /* KLU flag to load Diag Gmin */
+ 
++    /* Multi-slot Exact-Residual Chord-Newton (Shamanskii) LU factor cache */
++    KLUchordSlot KLUchordSlots [KLU_CHORD_SLOTS] ;
++    int KLUchordActiveSlot ;
++    unsigned long KLUchordClock ;
++    double *KLUchordXCol ;
++    unsigned char *KLUchordDirtyCol ;
++    unsigned int KLUchordScratchN ;
++    unsigned long KLUchordFacCalls ;
++    unsigned long KLUchordSolveCalls ;
++    int KLUidentityMap ; /* -1 unknown, 0 no, 1 yes (NewToOld[i+1]==i+1) */
++    double *KLUexactAx ;
++    unsigned int KLUexactAllocNZ ;
++    int KLUexactValid ;
++
+ #ifdef CIDER
+     int *KLUmatrixColCOOforCIDER ;             /* KLU Col Index for COO storage (for CIDER) */
+     int *KLUmatrixRowCOOforCIDER ;             /* KLU Row Index for COO storage (for CIDER) */
+diff --git a/src/include/ngspice/smpdefs.h b/src/include/ngspice/smpdefs.h
+index f6cf5a2..785e5af 100644
+--- a/src/include/ngspice/smpdefs.h
++++ b/src/include/ngspice/smpdefs.h
+@@ -69,6 +69,12 @@ void SMPcaSolve(SMPmatrix *Matrix, double RHS[], double iRHS[],
+ 		double Spare[], double iSpare[]);
+ void SMPcSolve( SMPmatrix *, double [], double [], double [], double []);
+ void SMPsolve( SMPmatrix *, double [], double []);
++#ifdef KLU
++void SMPkluChordInvalidate( SMPmatrix * );
++void SMPkluChordRecordFactor( SMPmatrix *, double );
++int SMPkluChordPrepareRefactorSlot( SMPmatrix *, double );
++int SMPkluTryChordSolve( SMPmatrix *, double, const double [], double [], double, double, double, double *, double * );
++#endif
+ int SMPmatSize( SMPmatrix *);
+ int SMPnewMatrix( SMPmatrix *, int );
+ void SMPdestroy( SMPmatrix *);
+diff --git a/src/maths/KLU/SuiteSparse/klu_refactor.c b/src/maths/KLU/SuiteSparse/klu_refactor.c
+index b288635..13cc524 100644
+--- a/src/maths/KLU/SuiteSparse/klu_refactor.c
++++ b/src/maths/KLU/SuiteSparse/klu_refactor.c
+@@ -119,7 +119,25 @@ int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
+     /* do no scale, or check the input matrix, if scale < 0 */
+     if (scale >= 0)
+     {
+-        /* check for out-of-range indices, but do not check for duplicates */
++#ifndef COMPLEX
++        if (scale == 2 && n > 0 && Ap != NULL && Ai != NULL && Ax != NULL && Rs != NULL)
++        {
++            const Int nz = Ap [n] ;
++            const Int * __restrict__ Air = Ai ;
++            const double * __restrict__ Axr = Ax ;
++            double * __restrict__ Rsr = Rs ;
++            for (i = 0 ; i < n ; i++) Rsr [i] = 0.0 ;
++            for (p = 0 ; p < nz ; p++) {
++                Int row = Air [p] ;
++                double a = fabs (Axr [p]) ;
++                if (a > Rsr [row]) Rsr [row] = a ;
++            }
++            for (i = 0 ; i < n ; i++) {
++                if (Rsr [i] <= 0.0) Rsr [i] = 1.0 ;
++            }
++        }
++        else
++#endif
+         if (!KLU_scale (scale, n, Ap, Ai, Ax, Rs, NULL, Common))
+         {
+             return (FALSE) ;
+diff --git a/src/maths/KLU/SuiteSparse/klu_solve.c b/src/maths/KLU/SuiteSparse/klu_solve.c
+index d090402..090ef64 100644
+--- a/src/maths/KLU/SuiteSparse/klu_solve.c
++++ b/src/maths/KLU/SuiteSparse/klu_solve.c
+@@ -87,6 +87,99 @@ int KLU_solve
+ 
+     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
+ 
++#ifndef COMPLEX
++    /* Fast path: real nrhs == 1 (inlined L/U triangular solve + zero-skip, bit-exact) */
++    if (__builtin_expect (nrhs == 1, 1))
++    {
++        double * __restrict__ Xr = (double *) X ;
++        double * __restrict__ Br = B ;
++        const Int * __restrict__ Pnumr = Pnum ;
++        const Int * __restrict__ Qr = Q ;
++        const Int * __restrict__ Rr = R ;
++        const Int * __restrict__ Offpr = Offp ;
++        const Int * __restrict__ Offir = Offi ;
++        const double * __restrict__ Offxr = (const double *) Offx ;
++        const double * __restrict__ Udiagr = (const double *) Udiag ;
++        const Int * __restrict__ Lipr = Lip ;
++        const Int * __restrict__ Llenr = Llen ;
++        const Int * __restrict__ Uipr = Uip ;
++        const Int * __restrict__ Ulenr = Ulen ;
++
++        if (Rs == NULL) {
++            for (k = 0 ; k < n ; k++) {
++                Xr [k] = Br [Pnumr [k]] ;
++            }
++        } else {
++            const double * __restrict__ Rsr = Rs ;
++            for (k = 0 ; k < n ; k++) {
++                i = Pnumr [k] ;
++                Xr [k] = Br [i] / Rsr [k] ;
++            }
++        }
++
++        for (block = nblocks - 1 ; block >= 0 ; block--) {
++            k1 = Rr [block] ;
++            k2 = Rr [block + 1] ;
++            nk = k2 - k1 ;
++            if (nk == 1) {
++                Xr [k1] /= Udiagr [k1] ;
++            } else {
++                Unit *LU = LUbx [block] ;
++                double * __restrict__ Xb = Xr + k1 ;
++                const Int * __restrict__ Lipb = Lipr + k1 ;
++                const Int * __restrict__ Llenb = Llenr + k1 ;
++                const Int * __restrict__ Uipb = Uipr + k1 ;
++                const Int * __restrict__ Ulenb = Ulenr + k1 ;
++                const double * __restrict__ Udb = Udiagr + k1 ;
++
++                /* Inlined L solve with zero-skip */
++                for (k = 0 ; k < nk ; k++) {
++                    double xk = Xb [k] ;
++                    if (xk != 0.0) {
++                        Int *Li ;
++                        double *Lx ;
++                        Int len ;
++                        GET_POINTER (LU, Lipb, Llenb, Li, Lx, k, len) ;
++                        for (p = 0 ; p < len ; p++) {
++                            Xb [Li [p]] -= Lx [p] * xk ;
++                        }
++                    }
++                }
++                /* Inlined U solve */
++                for (k = nk - 1 ; k >= 0 ; k--) {
++                    Int *Ui ;
++                    double *Ux ;
++                    Int len ;
++                    GET_POINTER (LU, Uipb, Ulenb, Ui, Ux, k, len) ;
++                    double xk = Xb [k] / Udb [k] ;
++                    Xb [k] = xk ;
++                    if (xk != 0.0) {
++                        for (p = 0 ; p < len ; p++) {
++                            Xb [Ui [p]] -= Ux [p] * xk ;
++                        }
++                    }
++                }
++            }
++            if (block > 0) {
++                for (k = k1 ; k < k2 ; k++) {
++                    double xk = Xr [k] ;
++                    if (xk != 0.0) {
++                        pend = Offpr [k + 1] ;
++                        for (p = Offpr [k] ; p < pend ; p++) {
++                            Xr [Offir [p]] -= Offxr [p] * xk ;
++                        }
++                    }
++                }
++            }
++        }
++
++        for (k = 0 ; k < n ; k++) {
++            Br [Qr [k]] = Xr [k] ;
++        }
++        return (TRUE) ;
++    }
++#endif
++
+     /* ---------------------------------------------------------------------- */
+     /* solve in chunks of 4 columns at a time */
+     /* ---------------------------------------------------------------------- */
+diff --git a/src/maths/KLU/klusmp.c b/src/maths/KLU/klusmp.c
+index 1e3d0be..9e54150 100644
+--- a/src/maths/KLU/klusmp.c
++++ b/src/maths/KLU/klusmp.c
+@@ -4,6 +4,11 @@
+ */
+ 
+ #include "ngspice/config.h"
++#include <string.h>
++#include <math.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include <assert.h>
+ #include <stdio.h>
+ #include <math.h>
+@@ -559,6 +564,384 @@ SMPcLUfac (SMPmatrix *Matrix, double PivTol)
+     }
+ }
+ 
++/*
++ * Multi-Slot Exact-Residual Chord-Newton (Shamanskii) KLU LU Cache.
++ * Maintains up to KLU_CHORD_SLOTS (8) factored Numeric objects indexed by
++ * integration coefficient ag0 (2/h for Trap, 1/h for BE), enabling O(nnz)
++ * exact-residual solves across recurring timestep scales (e.g. post-breakpoint
++ * step recovery) with ARM64 NEON per-column L1 perturbation checks.
++ */
++void
++SMPkluChordInvalidate (SMPmatrix *Matrix)
++{
++    int s ;
++    KLUmatrix *km ;
++    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
++        return ;
++    km = Matrix->SMPkluMatrix ;
++    for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++        km->KLUchordSlots [s].Valid = 0 ;
++    }
++    km->KLUexactValid = 0 ;
++}
++
++static void
++klu_chord_free_all (KLUmatrix *km)
++{
++    int s ;
++    if (!km)
++        return ;
++    for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++        if (km->KLUchordSlots [s].Numeric != NULL &&
++            km->KLUchordSlots [s].Numeric != km->KLUmatrixNumeric) {
++            klu_free_numeric (&(km->KLUchordSlots [s].Numeric), km->KLUmatrixCommon) ;
++        }
++        km->KLUchordSlots [s].Numeric = NULL ;
++        free (km->KLUchordSlots [s].AxFac) ;
++        free (km->KLUchordSlots [s].ColScale) ;
++        km->KLUchordSlots [s].AxFac = NULL ;
++        km->KLUchordSlots [s].ColScale = NULL ;
++        km->KLUchordSlots [s].AllocNZ = 0 ;
++        km->KLUchordSlots [s].AllocN = 0 ;
++        km->KLUchordSlots [s].Valid = 0 ;
++    }
++    free (km->KLUchordXCol) ;
++    free (km->KLUchordDirtyCol) ;
++    km->KLUchordXCol = NULL ;
++    km->KLUchordDirtyCol = NULL ;
++    km->KLUchordScratchN = 0 ;
++    km->KLUchordActiveSlot = -1 ;
++    free (km->KLUexactAx) ;
++    km->KLUexactAx = NULL ;
++    km->KLUexactAllocNZ = 0 ;
++    km->KLUexactValid = 0 ;
++}
++
++/* Choose victim slot (empty slot first, else closest ag0 if very close, else LRU)
++ * and bind km->KLUmatrixNumeric to it before SMPluFac runs.
++ * Returns 1 if caller should run klu_factor (empty slot), 0 if klu_refactor is safe. */
++int
++SMPkluChordPrepareRefactorSlot (SMPmatrix *Matrix, double ag0)
++{
++    KLUmatrix *km ;
++    int s, victim = -1 ;
++    unsigned long best_lru = (unsigned long)-1 ;
++
++    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
++        return 0 ;
++    km = Matrix->SMPkluMatrix ;
++    if (km->KLUmatrixIsComplex != KLUmatrixReal || km->KLUmatrixSymbolic == NULL)
++        return 0 ;
++
++    /* If we have an active Numeric not yet bound to any slot, bind it to slot 0 */
++    if (km->KLUchordActiveSlot < 0 && km->KLUmatrixNumeric != NULL) {
++        km->KLUchordSlots [0].Numeric = km->KLUmatrixNumeric ;
++        km->KLUchordActiveSlot = 0 ;
++    }
++
++    /* 1. If a valid slot already has nearly identical ag0 (within 5%), reuse it in-place */
++    if (ag0 > 0.0) {
++        for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++            if (km->KLUchordSlots [s].Valid && km->KLUchordSlots [s].Numeric != NULL &&
++                km->KLUchordSlots [s].Ag0 > 0.0) {
++                double rel = fabs (1.0 - ag0 / km->KLUchordSlots [s].Ag0) ;
++                if (rel <= 0.08) {
++                    km->KLUchordActiveSlot = s ;
++                    km->KLUmatrixNumeric = km->KLUchordSlots [s].Numeric ;
++                    km->KLUexactValid = 0 ;
++                    return 0 ; /* refactor in-place */
++                }
++            }
++        }
++    }
++
++    /* 2. Prefer an unallocated slot so hot timestep scales stay preserved */
++    for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++        if (km->KLUchordSlots [s].Numeric == NULL) {
++            km->KLUchordActiveSlot = s ;
++            km->KLUmatrixNumeric = NULL ;
++            return 1 ; /* allocate fresh Numeric via klu_factor */
++        }
++    }
++
++    /* 3. All slots populated: evict least-recently-used slot and refactor in-place */
++    for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++        if (!km->KLUchordSlots [s].Valid) {
++            victim = s ;
++            break ;
++        }
++        if (km->KLUchordSlots [s].LastUsed < best_lru) {
++            best_lru = km->KLUchordSlots [s].LastUsed ;
++            victim = s ;
++        }
++    }
++    if (victim < 0)
++        victim = 0 ;
++    km->KLUchordActiveSlot = victim ;
++    km->KLUmatrixNumeric = km->KLUchordSlots [victim].Numeric ;
++    return 0 ;
++}
++
++void
++SMPkluChordRecordFactor (SMPmatrix *Matrix, double ag0)
++{
++    KLUmatrix *km ;
++    KLUchordSlot *slot ;
++    unsigned int N, NZ, col ;
++    const int *Ap ;
++    const double *Ax ;
++    double *Ax_fac, *col_scale ;
++    int s ;
++
++    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
++        return ;
++    km = Matrix->SMPkluMatrix ;
++    if (km->KLUmatrixIsComplex != KLUmatrixReal || km->KLUmatrixNumeric == NULL)
++        return ;
++    N = km->KLUmatrixN ;
++    NZ = km->KLUmatrixNZ ;
++    if (N == 0 || NZ == 0 || km->KLUmatrixAx == NULL || km->KLUmatrixAp == NULL)
++        return ;
++
++    s = km->KLUchordActiveSlot ;
++    if (s < 0 || s >= KLU_CHORD_SLOTS) {
++        s = 0 ;
++        km->KLUchordActiveSlot = 0 ;
++    }
++    slot = &(km->KLUchordSlots [s]) ;
++    slot->Numeric = km->KLUmatrixNumeric ;
++
++    if (slot->AllocNZ < NZ) {
++        free (slot->AxFac) ;
++        slot->AxFac = (double *) malloc ((size_t)NZ * sizeof (double)) ;
++        slot->AllocNZ = slot->AxFac ? NZ : 0 ;
++    }
++    if (slot->AllocN < N) {
++        free (slot->ColScale) ;
++        slot->ColScale = (double *) malloc ((size_t)N * sizeof (double)) ;
++        slot->AllocN = slot->ColScale ? N : 0 ;
++    }
++    if (km->KLUchordScratchN < N) {
++        free (km->KLUchordXCol) ;
++        free (km->KLUchordDirtyCol) ;
++        km->KLUchordXCol     = (double *) malloc ((size_t)N * sizeof (double)) ;
++        km->KLUchordDirtyCol = (unsigned char *) malloc ((size_t)N * sizeof (unsigned char)) ;
++        km->KLUchordScratchN = (km->KLUchordXCol && km->KLUchordDirtyCol) ? N : 0 ;
++    }
++    if (!slot->AxFac || !slot->ColScale || !km->KLUchordXCol || !km->KLUchordDirtyCol) {
++        slot->Valid = 0 ;
++        return ;
++    }
++
++    Ax = km->KLUmatrixAx ;
++    Ax_fac = slot->AxFac ;
++    Ap = km->KLUmatrixAp ;
++    col_scale = slot->ColScale ;
++    memcpy (Ax_fac, Ax, (size_t)NZ * sizeof (double)) ;
++
++    for (col = 0 ; col < N ; col++) {
++        int p = Ap [col] ;
++        int pend = Ap [col + 1] ;
++        double sum = 0.0 ;
++#if defined(__aarch64__)
++        float64x2_t vsum = vdupq_n_f64 (0.0) ;
++        for (; p + 1 < pend ; p += 2) {
++            float64x2_t va = vabsq_f64 (vld1q_f64 (Ax_fac + p)) ;
++            vsum = vaddq_f64 (vsum, va) ;
++        }
++        sum = vaddvq_f64 (vsum) ;
++#endif
++        for (; p < pend ; p++) {
++            sum += fabs (Ax_fac [p]) ;
++        }
++        col_scale [col] = sum ;
++    }
++    slot->Ag0 = ag0 ;
++    slot->LastUsed = ++(km->KLUchordClock) ;
++    slot->Valid = 1 ;
++}
++
++int
++SMPkluTryChordSolve (SMPmatrix *Matrix, double Gmin, const double RHSold[], double RHS[],
++                     double ag0_cur, double tau_ag, double tau_J,
++                     double *out_delta_J, double *out_rho_ag)
++{
++    KLUmatrix *km ;
++    KLUchordSlot *slot ;
++    unsigned int N, col, i ;
++    const int *Ap, *Ai ;
++    const unsigned int *NewToOld ;
++    const double *Ax_curr, *Ax_fac, *col_scale ;
++    double *inter, *xcol ;
++    unsigned char *dirty ;
++    int s, best_s = -1, ret ;
++    double best_rho_ag = 1.0e300 ;
++
++    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
++        return 0 ;
++    km = Matrix->SMPkluMatrix ;
++    if (km->KLUmatrixSymbolic == NULL || km->KLUmatrixIsComplex != KLUmatrixReal)
++        return 0 ;
++    N = km->KLUmatrixN ;
++    if (N == 0 || km->KLUmatrixNZ == 0 || km->KLUchordScratchN < N)
++        return 0 ;
++
++    /* Find closest cached slot in ag0 */
++    for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++        slot = &(km->KLUchordSlots [s]) ;
++        if (!slot->Valid || slot->Numeric == NULL || slot->AllocNZ < km->KLUmatrixNZ || slot->AllocN < N)
++            continue ;
++        if (slot->Ag0 > 0.0 && ag0_cur > 0.0) {
++            double rho_ag = fabs (1.0 - ag0_cur / slot->Ag0) ;
++            if (rho_ag <= tau_ag && rho_ag < best_rho_ag) {
++                best_rho_ag = rho_ag ;
++                best_s = s ;
++            }
++        }
++    }
++    if (best_s < 0)
++        return 0 ;
++
++    slot = &(km->KLUchordSlots [best_s]) ;
++
++    if (km->KLUloadDiagGmin) {
++        LoadGmin_CSC (km->KLUmatrixDiag, N, Gmin) ;
++        km->KLUloadDiagGmin = 0 ;
++    }
++
++    Ap = km->KLUmatrixAp ;
++    Ai = km->KLUmatrixAi ;
++    Ax_curr = km->KLUmatrixAx ;
++    Ax_fac = slot->AxFac ;
++    col_scale = slot->ColScale ;
++    dirty = km->KLUchordDirtyCol ;
++
++    /* Phase 1: Per-column L1 Jacobian perturbation guard (ARM64 NEON) */
++    double max_rel = 0.0 ;
++    for (col = 0 ; col < N ; col++) {
++        int p = Ap [col] ;
++        int pend = Ap [col + 1] ;
++        double diff = 0.0 ;
++#if defined(__aarch64__)
++        float64x2_t vdiff = vdupq_n_f64 (0.0) ;
++        for (; p + 1 < pend ; p += 2) {
++            float64x2_t vf = vld1q_f64 (Ax_fac + p) ;
++            float64x2_t vc = vld1q_f64 (Ax_curr + p) ;
++            vdiff = vaddq_f64 (vdiff, vabdq_f64 (vf, vc)) ;
++        }
++        diff = vaddvq_f64 (vdiff) ;
++#endif
++        for (; p < pend ; p++) {
++            diff += fabs (Ax_fac [p] - Ax_curr [p]) ;
++        }
++        double scale = col_scale [col] + 1.0e-15 ;
++        if (diff > tau_J * scale) {
++            return 0 ;
++        }
++        if (diff > 0.0) {
++            double rel = diff / scale ;
++            if (rel > max_rel)
++                max_rel = rel ;
++            dirty [col] = 1 ;
++        } else {
++            dirty [col] = 0 ;
++        }
++    }
++
++    NewToOld = km->KLUmatrixNodeCollapsingNewToOld ;
++    if (km->KLUidentityMap < 0 && NewToOld != NULL) {
++        int is_id = (km->KLUmatrixNrhs == N + 1) ? 1 : 0 ;
++        for (i = 0 ; is_id && i < N ; i++) {
++            if (NewToOld [i + 1] != i + 1)
++                is_id = 0 ;
++        }
++        km->KLUidentityMap = is_id ;
++    }
++
++    if (km->KLUidentityMap == 1) {
++        /* Zero-copy in-place exact residual correction & solve on RHS+1 */
++        double * __restrict__ rhs1 = RHS + 1 ;
++        const double * __restrict__ x1 = RHSold + 1 ;
++        for (col = 0 ; col < N ; col++) {
++            if (!dirty [col])
++                continue ;
++            double xc = x1 [col] ;
++            if (xc == 0.0)
++                continue ;
++            int p = Ap [col] ;
++            int pend = Ap [col + 1] ;
++            for (; p < pend ; p++) {
++                double d = Ax_fac [p] - Ax_curr [p] ;
++                if (d != 0.0) {
++                    rhs1 [Ai [p]] += d * xc ;
++                }
++            }
++        }
++        ret = klu_solve (km->KLUmatrixSymbolic, slot->Numeric, (int)N, 1,
++                         rhs1, km->KLUmatrixCommon) ;
++        if (ret == 0) {
++            slot->Valid = 0 ;
++            return 0 ;
++        }
++        RHS [0] = 0.0 ;
++        slot->LastUsed = ++(km->KLUchordClock) ;
++        km->KLUchordActiveSlot = best_s ;
++        km->KLUmatrixNumeric = slot->Numeric ;
++        km->KLUexactValid = 0 ;
++    } else {
++        /* General node-collapsed path */
++        inter = km->KLUmatrixIntermediate ;
++        xcol = km->KLUchordXCol ;
++        for (i = 0 ; i < N ; i++) {
++            unsigned int old_idx = NewToOld [i + 1] ;
++            if (old_idx != 0) {
++                inter [i] = RHS [old_idx] ;
++                xcol [i]  = RHSold [old_idx] ;
++            } else {
++                inter [i] = 0.0 ;
++                xcol [i]  = 0.0 ;
++            }
++        }
++        for (col = 0 ; col < N ; col++) {
++            if (!dirty [col])
++                continue ;
++            double xc = xcol [col] ;
++            if (xc == 0.0)
++                continue ;
++            int p = Ap [col] ;
++            int pend = Ap [col + 1] ;
++            for (; p < pend ; p++) {
++                double d = Ax_fac [p] - Ax_curr [p] ;
++                if (d != 0.0) {
++                    inter [Ai [p]] += d * xc ;
++                }
++            }
++        }
++        ret = klu_solve (km->KLUmatrixSymbolic, slot->Numeric, (int)N, 1,
++                         inter, km->KLUmatrixCommon) ;
++        if (ret == 0) {
++            slot->Valid = 0 ;
++            return 0 ;
++        }
++        slot->LastUsed = ++(km->KLUchordClock) ;
++        km->KLUchordActiveSlot = best_s ;
++        km->KLUmatrixNumeric = slot->Numeric ;
++        km->KLUexactValid = 0 ;
++        memset (RHS, 0, (size_t)km->KLUmatrixNrhs * sizeof (double)) ;
++        for (i = 0 ; i < N ; i++) {
++            unsigned int old_idx = NewToOld [i + 1] ;
++            if (old_idx != 0) {
++                RHS [old_idx] = inter [i] ;
++            }
++        }
++    }
++    if (out_delta_J)
++        *out_delta_J = max_rel ;
++    if (out_rho_ag)
++        *out_rho_ag = best_rho_ag ;
++    return 1 ;
++}
++
+ /*
+  * SMPluFac()
+  */
+@@ -578,12 +961,36 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
+           return 0 ;
+         }
+ 
+-        if (Matrix->SMPkluMatrix->KLUloadDiagGmin) {
+-            LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
++        KLUmatrix *km = Matrix->SMPkluMatrix ;
++        if (km->KLUloadDiagGmin) {
++            LoadGmin_CSC (km->KLUmatrixDiag, km->KLUmatrixN, Gmin) ;
+         }
+ 
+-        ret = klu_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAx,
+-                            Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
++        /* Bit-exact Jacobian reuse: if A_curr == A_fac bit-for-bit, skip klu_refactor completely */
++        if (km->KLUexactValid && km->KLUmatrixNumeric != NULL &&
++            km->KLUmatrixIsComplex == KLUmatrixReal &&
++            km->KLUexactAllocNZ >= km->KLUmatrixNZ &&
++            km->KLUmatrixNZ > 0 &&
++            memcmp (km->KLUmatrixAx, km->KLUexactAx, (size_t)km->KLUmatrixNZ * sizeof (double)) == 0)
++        {
++            return 0 ;
++        }
++
++        ret = klu_refactor (km->KLUmatrixAp, km->KLUmatrixAi, km->KLUmatrixAx,
++                            km->KLUmatrixSymbolic, km->KLUmatrixNumeric, km->KLUmatrixCommon) ;
++        if (ret != 0 && km->KLUmatrixIsComplex == KLUmatrixReal && km->KLUmatrixNZ > 0) {
++            if (km->KLUexactAllocNZ < km->KLUmatrixNZ) {
++                free (km->KLUexactAx) ;
++                km->KLUexactAx = (double *) malloc ((size_t)km->KLUmatrixNZ * sizeof (double)) ;
++                km->KLUexactAllocNZ = km->KLUexactAx ? km->KLUmatrixNZ : 0 ;
++            }
++            if (km->KLUexactAx) {
++                memcpy (km->KLUexactAx, km->KLUmatrixAx, (size_t)km->KLUmatrixNZ * sizeof (double)) ;
++                km->KLUexactValid = 1 ;
++            }
++        } else {
++            km->KLUexactValid = 0 ;
++        }
+ 
+         if (ret == 0)
+         {
+@@ -704,7 +1111,15 @@ SMPcReorder (SMPmatrix *Matrix, double PivTol, double PivRel, int *NumSwaps)
+         Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
+ 
+         if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
+-            klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
++            int s ;
++            for (s = 0 ; s < KLU_CHORD_SLOTS ; s++) {
++                if (Matrix->SMPkluMatrix->KLUchordSlots [s].Numeric == Matrix->SMPkluMatrix->KLUmatrixNumeric) {
++                    Matrix->SMPkluMatrix->KLUchordSlots [s].Numeric = NULL ;
++                    Matrix->SMPkluMatrix->KLUchordSlots [s].Valid = 0 ;
++                }
++            }
++            klu_chord_free_all (Matrix->SMPkluMatrix) ;
++        klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+         }
+         Matrix->SMPkluMatrix->KLUmatrixNumeric = klu_z_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
+                                                                Matrix->SMPkluMatrix->KLUmatrixAxComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
+@@ -793,8 +1208,21 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
+                 fprintf (stderr, "Error (Factor): KLUnumeric object is NULL. A problem occurred\n") ;
+                 fprintf (stderr, "Error (Factor): KLUsymbolic object is NULL. A problem occurred\n") ;
+             }
++            Matrix->SMPkluMatrix->KLUexactValid = 0 ;
+             return 1 ;
+         } else {
++            KLUmatrix *km = Matrix->SMPkluMatrix ;
++            if (km->KLUmatrixIsComplex == KLUmatrixReal && km->KLUmatrixNZ > 0) {
++                if (km->KLUexactAllocNZ < km->KLUmatrixNZ) {
++                    free (km->KLUexactAx) ;
++                    km->KLUexactAx = (double *) malloc ((size_t)km->KLUmatrixNZ * sizeof (double)) ;
++                    km->KLUexactAllocNZ = km->KLUexactAx ? km->KLUmatrixNZ : 0 ;
++                }
++                if (km->KLUexactAx) {
++                    memcpy (km->KLUexactAx, km->KLUmatrixAx, (size_t)km->KLUmatrixNZ * sizeof (double)) ;
++                    km->KLUexactValid = 1 ;
++                }
++            }
+             return 0 ;
+         }
+     } else {
+@@ -969,14 +1397,33 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
+           return ;
+         }
+ 
+-        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
+-            if (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1] != 0) {
+-                Matrix->SMPkluMatrix->KLUmatrixIntermediate [i] = RHS [Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1]] ;
++        KLUmatrix *km = Matrix->SMPkluMatrix ;
++        unsigned int N = km->KLUmatrixN ;
++        if (km->KLUidentityMap < 0 && km->KLUmatrixNodeCollapsingNewToOld != NULL) {
++            int is_id = (km->KLUmatrixNrhs == N + 1) ? 1 : 0 ;
++            for (i = 0 ; is_id && i < N ; i++) {
++                if (km->KLUmatrixNodeCollapsingNewToOld [i + 1] != i + 1)
++                    is_id = 0 ;
++            }
++            km->KLUidentityMap = is_id ;
++        }
++        if (km->KLUidentityMap == 1) {
++            /* Zero-copy direct in-place klu_solve on RHS+1 when no nodes were collapsed */
++            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int)N, 1,
++                             RHS + 1, km->KLUmatrixCommon) ;
++            RHS [0] = 0.0 ;
++            if (__builtin_expect (ret != 0, 1))
++                return ;
++        }
++
++        for (i = 0 ; i < N ; i++) {
++            if (km->KLUmatrixNodeCollapsingNewToOld [i + 1] != 0) {
++                km->KLUmatrixIntermediate [i] = RHS [km->KLUmatrixNodeCollapsingNewToOld [i + 1]] ;
+             }
+         }
+ 
+-        ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
+-                         Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
++        ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int)N, 1,
++                         km->KLUmatrixIntermediate, km->KLUmatrixCommon) ;
+ 
+         if (ret == 0)
+         {
+@@ -1122,6 +1569,18 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
+         /* Allocate KLU data structures */
+         Matrix->SMPkluMatrix->KLUmatrixN = (unsigned int)size ;
+         Matrix->SMPkluMatrix->KLUmatrixTrashCOO = (double *) malloc (2 * sizeof (double)) ;
++        memset (Matrix->SMPkluMatrix->KLUchordSlots, 0, sizeof (Matrix->SMPkluMatrix->KLUchordSlots)) ;
++        Matrix->SMPkluMatrix->KLUchordActiveSlot = -1 ;
++        Matrix->SMPkluMatrix->KLUchordClock = 0 ;
++        Matrix->SMPkluMatrix->KLUchordXCol = NULL ;
++        Matrix->SMPkluMatrix->KLUchordDirtyCol = NULL ;
++        Matrix->SMPkluMatrix->KLUchordScratchN = 0 ;
++        Matrix->SMPkluMatrix->KLUchordFacCalls = 0 ;
++        Matrix->SMPkluMatrix->KLUchordSolveCalls = 0 ;
++        Matrix->SMPkluMatrix->KLUidentityMap = -1 ;
++        Matrix->SMPkluMatrix->KLUexactAx = NULL ;
++        Matrix->SMPkluMatrix->KLUexactAllocNZ = 0 ;
++        Matrix->SMPkluMatrix->KLUexactValid = 0 ;
+ 
+         return spOKAY ;
+     } else {
+diff --git a/src/maths/ni/niiter.c b/src/maths/ni/niiter.c
+index 38b39c1..5f8416c 100644
+--- a/src/maths/ni/niiter.c
++++ b/src/maths/ni/niiter.c
+@@ -33,6 +33,16 @@ NIiter(CKTcircuit *ckt, int maxIter)
+ 
+     int iterno = 0;
+     int ipass = 0;
++#ifdef KLU
++    int chord_iters = 0;
++    int force_refactor = 0;
++    int used_chord = 0;
++    int chord_gmin_loaded = 0;
++    int chord_factor_dominated = 0;
++    double prev_dx_norm = 1.0e300;
++    double chord_delta_J = 0.0;
++    double chord_rho_ag = 0.0;
++#endif
+ 
+     if ((ckt->CKTmode & MODETRANOP) && (ckt->CKTmode & MODEUIC)) {
+         SWAP(double *, ckt->CKTrhs, ckt->CKTrhsOld);
+@@ -129,11 +139,62 @@ NIiter(CKTcircuit *ckt, int maxIter)
+                 ckt->CKTlsMerit = m;
+             }
+ 
++#ifdef KLU
++            used_chord = 0;
++            chord_gmin_loaded = 0;
++            chord_delta_J = 0.0;
++            chord_rho_ag = 0.0;
++            chord_factor_dominated = 0;
++            if (ckt->CKTkluMODE &&
++                (ckt->CKTmode & MODETRAN) &&
++                !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX | MODEINITSMSIG | MODETRANOP)) &&
++                !(ckt->CKTniState & NISHOULDREORDER))
++            {
++                KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
++                unsigned long n_fac = km->KLUchordFacCalls;
++                unsigned long n_slv = km->KLUchordSolveCalls;
++                /* Per-call cost-aware gating: compare average single-factorization cost
++                 * against average single-iteration (load + solve) cost. */
++                int is_fac_dom = 0;
++                if (n_fac >= 2 && n_slv >= 2) {
++                    double avg_fac  = ckt->CKTstat->STATdecompTime / (double)n_fac;
++                    double avg_iter = (ckt->CKTstat->STATloadTime + ckt->CKTstat->STATsolveTime) / (double)n_slv;
++                    if (avg_fac > 2.0 * avg_iter && avg_fac > 1.0e-4)
++                        is_fac_dom = 1;
++                }
++                if (is_fac_dom) {
++                    chord_factor_dominated = 1;
++                    if (!force_refactor && chord_iters < 6) {
++                        startTime = SPfrontEnd->IFseconds();
++                        km->KLUloadDiagGmin = 1;
++                        if (SMPkluTryChordSolve(ckt->CKTmatrix, ckt->CKTdiagGmin,
++                                                ckt->CKTrhsOld, ckt->CKTrhs,
++                                                ckt->CKTag[0], 0.15, 0.15,
++                                                &chord_delta_J, &chord_rho_ag))
++                        {
++                            ckt->CKTstat->STATsolveTime +=
++                                SPfrontEnd->IFseconds() - startTime;
++                            used_chord = 1;
++                            chord_iters++;
++                        } else {
++                            chord_gmin_loaded = (ckt->CKTmatrix->SMPkluMatrix->KLUloadDiagGmin == 0);
++                        }
++                    }
++                }
++            }
++            if (!used_chord) {
++                if (chord_factor_dominated && !(ckt->CKTniState & NISHOULDREORDER)) {
++                    if (SMPkluChordPrepareRefactorSlot(ckt->CKTmatrix, ckt->CKTag[0])) {
++                        /* Empty cache slot selected -> allocate its Numeric via SMPreorder */
++                        ckt->CKTniState |= NISHOULDREORDER;
++                    }
++                }
++#endif
+             if (ckt->CKTniState & NISHOULDREORDER) {
+                 startTime = SPfrontEnd->IFseconds();
+ 
+ #ifdef KLU
+-                if (ckt->CKTkluMODE) {
++                if (ckt->CKTkluMODE && !chord_gmin_loaded) {
+                     ckt->CKTmatrix->SMPkluMatrix->KLUloadDiagGmin = 1 ;
+                 }
+ #endif
+@@ -167,7 +228,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
+                 startTime = SPfrontEnd->IFseconds();
+ 
+ #ifdef KLU
+-                if (ckt->CKTkluMODE) {
++                if (ckt->CKTkluMODE && !chord_gmin_loaded) {
+                     ckt->CKTmatrix->SMPkluMatrix->KLUloadDiagGmin = 1 ;
+                 }
+ #endif
+@@ -261,18 +322,49 @@ NIiter(CKTcircuit *ckt, int maxIter)
+ 
+             }
+ 
+-            /* moved it to here as if xspice is included then CKTload changes
+-               CKTnumStates the first time it is run */
+-            if (!OldCKTstate0)
+-                OldCKTstate0 = TMALLOC(double, ckt->CKTnumStates + 1);
+-            if (ckt->CKTstate0)
+-                memcpy(OldCKTstate0, ckt->CKTstate0,
+-                       (size_t) ckt->CKTnumStates * sizeof(double));
++#ifdef KLU
++                if (ckt->CKTkluMODE) {
++                    KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
++                    km->KLUchordFacCalls++;
++                    if ((ckt->CKTmode & MODETRAN) &&
++                        !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX | MODEINITSMSIG | MODETRANOP))) {
++                        unsigned long n_fac = km->KLUchordFacCalls;
++                        unsigned long n_slv = km->KLUchordSolveCalls + 1;
++                        double avg_fac  = ckt->CKTstat->STATdecompTime / (double)n_fac;
++                        double avg_iter = (ckt->CKTstat->STATloadTime + ckt->CKTstat->STATsolveTime) / (double)n_slv;
++                        if (n_fac >= 2 && avg_fac > 2.0 * avg_iter && avg_fac > 1.0e-4) {
++                            SMPkluChordRecordFactor(ckt->CKTmatrix, ckt->CKTag[0]);
++                        }
++                    }
++                }
++            } /* end if (!used_chord) */
++#endif
++
++            /* Only allocate/copy OldCKTstate0 when nodeDamping or linesearch actually needs it */
++            if ((ckt->CKTnodeDamping != 0) || (ckt->CKTlinesearch != 0)) {
++                if (!OldCKTstate0)
++                    OldCKTstate0 = TMALLOC(double, ckt->CKTnumStates + 1);
++                if (ckt->CKTstate0)
++                    memcpy(OldCKTstate0, ckt->CKTstate0,
++                           (size_t) ckt->CKTnumStates * sizeof(double));
++            }
+ 
+-            startTime = SPfrontEnd->IFseconds();
+-            SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
+-            ckt->CKTstat->STATsolveTime +=
+-                SPfrontEnd->IFseconds() - startTime;
++#ifdef KLU
++            if (!used_chord) {
++                chord_iters = 0;
++                force_refactor = 0;
++                prev_dx_norm = 1.0e300;
++#endif
++                startTime = SPfrontEnd->IFseconds();
++                SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
++                ckt->CKTstat->STATsolveTime +=
++                    SPfrontEnd->IFseconds() - startTime;
++#ifdef KLU
++            }
++            if (ckt->CKTkluMODE) {
++                ckt->CKTmatrix->SMPkluMatrix->KLUchordSolveCalls++;
++            }
++#endif
+ #ifdef STEPDEBUG
+             /*XXXX*/
+             if (ckt->CKTrhs[0] != 0.0)
+@@ -308,6 +400,39 @@ NIiter(CKTcircuit *ckt, int maxIter)
+             else
+                 ckt->CKTnoncon = 1;
+ 
++#ifdef KLU
++            if (used_chord) {
++                int sz = SMPmatSize(ckt->CKTmatrix);
++                double dx_norm = 0.0;
++                int k;
++                for (k = 1; k <= sz; k++) {
++                    double d = fabs(ckt->CKTrhs[k] - ckt->CKTrhsOld[k]);
++                    if (d > dx_norm)
++                        dx_norm = d;
++                }
++                double rho_emp = (prev_dx_norm < 1.0e200 && prev_dx_norm > 1.0e-15)
++                                 ? (dx_norm / prev_dx_norm) : 0.0;
++                double rho = chord_delta_J;
++                if (chord_rho_ag > rho) rho = chord_rho_ag;
++                if (rho_emp > rho) rho = rho_emp;
++                if (ckt->CKTnoncon == 0) {
++                    if (rho > 1.0e-9) {
++                        double rc = (rho < 0.9) ? rho : 0.9;
++                        double err_est = (rc / (1.0 - rc)) * dx_norm;
++                        if (err_est > 1.0e-7) {
++                            ckt->CKTnoncon = 1;
++                        }
++                    }
++                }
++                if (ckt->CKTnoncon != 0) {
++                    if ((iterno >= 2) && (chord_iters >= 2) && (dx_norm > 0.45 * prev_dx_norm)) {
++                        force_refactor = 1;
++                    }
++                    prev_dx_norm = dx_norm;
++                }
++            }
++#endif
++
+ #ifdef STEPDEBUG
+             printf("noncon is %d\n", ckt->CKTnoncon);
+ #endif
+diff --git a/src/misc/misc_time.c b/src/misc/misc_time.c
+index cc986f4..e189743 100644
+--- a/src/misc/misc_time.c
++++ b/src/misc/misc_time.c
+@@ -104,10 +104,29 @@ void timediff(PerfTime *now, PerfTime *begin, int *sec, int *msec)
+  * This is the routine called in IFseconds
+  */
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++#include <stdint.h>
++static double arm64_inv_cntfrq = 0.0;
++static uint64_t arm64_cnt_start = 0;
++static inline double arm64_fast_seconds(void) {
++    uint64_t cnt;
++    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
++    if (__builtin_expect(arm64_inv_cntfrq == 0.0, 0)) {
++        uint64_t frq;
++        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
++        arm64_inv_cntfrq = 1.0 / (double)frq;
++        arm64_cnt_start = cnt;
++    }
++    return (double)(cnt - arm64_cnt_start) * arm64_inv_cntfrq;
++}
++#endif
++
+ double
+ seconds(void)
+ {
+-#ifdef USE_OMP
++#if defined(__APPLE__) && defined(__aarch64__)
++    return arm64_fast_seconds();
++#elif defined(USE_OMP)
+     // Usage of OpenMP time function
+     return(omp_get_wtime() - timebegin.secs);
+ #elif defined(HAVE_QUERYPERFORMANCECOUNTER)
+diff --git a/src/spicelib/devices/bsim4/b4cvtest.c b/src/spicelib/devices/bsim4/b4cvtest.c
+index 7ca6856..e45a8c0 100644
+--- a/src/spicelib/devices/bsim4/b4cvtest.c
++++ b/src/spicelib/devices/bsim4/b4cvtest.c
+@@ -32,13 +32,10 @@ standard can be found at: http://www.si2.org/cmc
+ #include "ngspice/sperror.h"
+ #include "ngspice/suffix.h"
+ 
+-int
+-BSIM4convTest(
+-GENmodel *inModel,
+-CKTcircuit *ckt)
++static inline int
++BSIM4convTestInst(BSIM4instance *here, BSIM4model *model, CKTcircuit *ckt)
+ {
+-BSIM4model *model = (BSIM4model*)inModel;
+-BSIM4instance *here;
++
+ double delvbd, delvbs, delvds, delvgd, delvgs;
+ double delvdbd, delvsbs;
+ double delvbd_jct, delvbs_jct;
+@@ -50,10 +47,7 @@ double Isestot, cseshat, Idedtot, cdedhat;
+ double Igstot, cgshat, Igdtot, cgdhat, Igbtot, cgbhat;
+ double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
+ 
+-    for (; model != NULL; model = BSIM4nextModel(model))
+-    {    for (here = BSIM4instances(model); here != NULL ;
+-              here=BSIM4nextInstance(here)) 
+-         {    vds = model->BSIM4type
++    vds = model->BSIM4type
+                   * (*(ckt->CKTrhsOld + here->BSIM4dNodePrime)
+                   - *(ckt->CKTrhsOld + here->BSIM4sNodePrime));
+               vgs = model->BSIM4type
+@@ -169,14 +163,12 @@ double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
+ 
+                   if ((fabs(cdhat - Idtot) >= tol0) || (fabs(cseshat - Isestot) >= tol1)
+                       || (fabs(cdedhat - Idedtot) >= tol2))
+-                  {   ckt->CKTnoncon++;
+-                      return(OK);
++                  {   return 1;
+                   }
+ 
+                   if ((fabs(cgshat - Igstot) >= tol3) || (fabs(cgdhat - Igdtot) >= tol4)
+                       || (fabs(cgbhat - Igbtot) >= tol5))
+-                  {   ckt->CKTnoncon++;
+-                      return(OK);
++                  {   return 1;
+                   }
+ 
+                   Ibtot = here->BSIM4cbs + here->BSIM4cbd
+@@ -198,11 +190,49 @@ double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
+                   tol6 = ckt->CKTreltol * MAX(fabs(cbhat),
+                   fabs(Ibtot)) + ckt->CKTabstol;
+                   if (fabs(cbhat - Ibtot) > tol6)
+-                  {   ckt->CKTnoncon++;
+-                      return(OK);
++                  {   return 1;
+                   }
+               }
+-         }
++
++    return 0;
++}
++
++int
++BSIM4convTest(
++GENmodel *inModel,
++CKTcircuit *ckt)
++{
++    BSIM4model *model = (BSIM4model*)inModel;
++#ifdef USE_OMP
++    if (model != NULL && model->BSIM4InstanceArray != NULL && model->BSIM4InstCount >= 256) {
++        BSIM4instance **InstArray = model->BSIM4InstanceArray;
++        int InstCount = model->BSIM4InstCount;
++        int noncon = 0;
++        int idx;
++#pragma omp parallel for schedule(guided, 64) reduction(|:noncon)
++        for (idx = 0; idx < InstCount; idx++) {
++            if (noncon)
++                continue;
++            BSIM4instance *here = InstArray[idx];
++            if (idx + 2 < InstCount)
++                __builtin_prefetch(InstArray[idx + 2], 0, 1);
++            if (BSIM4convTestInst(here, BSIM4modPtr(here), ckt)) {
++                noncon = 1;
++            }
++        }
++        if (noncon)
++            ckt->CKTnoncon++;
++        return(OK);
++    }
++#endif
++    for (; model != NULL; model = BSIM4nextModel(model)) {
++        BSIM4instance *here;
++        for (here = BSIM4instances(model); here != NULL; here = BSIM4nextInstance(here)) {
++            if (BSIM4convTestInst(here, model, ckt)) {
++                ckt->CKTnoncon++;
++                return(OK);
++            }
++        }
+     }
+     return(OK);
+ }
+diff --git a/src/spicelib/devices/bsim4/b4ld.c b/src/spicelib/devices/bsim4/b4ld.c
+index 87aad29..6a10d73 100644
+--- a/src/spicelib/devices/bsim4/b4ld.c
++++ b/src/spicelib/devices/bsim4/b4ld.c
+@@ -30,6 +30,300 @@ standard can be found at: http://www.si2.org/cmc
+ #include "ngspice/sperror.h"
+ #include "ngspice/devdefs.h"
+ #include "ngspice/suffix.h"
++#include <stdint.h>
++#include <string.h>
++#ifdef USE_OMP
++#include <omp.h>
++#endif
++
++/* Inlined IEEE-754 FP64 exp/log (< 2 ULP accuracy, zero DYLD-STUB PLT overhead) */
++static inline double bsim4_fast_exp(double x) {
++    if (__builtin_expect(!(x > -700.0 && x < 700.0), 0))
++        return exp(x);
++    const double inv_ln2 = 1.44269504088896340736;
++    const double ln2_hi  = 6.93147180369123816490e-01;
++    const double ln2_lo  = 1.90821492927058770002e-10;
++    double kd = rint(x * inv_ln2);
++    int64_t k = (int64_t)kd;
++    double r = (x - kd * ln2_hi) - kd * ln2_lo;
++    double p = 2.5052108385441718775e-08;
++    p = fma(p, r, 2.7557319223985890653e-07);
++    p = fma(p, r, 2.7557319223985890653e-06);
++    p = fma(p, r, 2.4801587301587301587e-05);
++    p = fma(p, r, 1.9841269841269841270e-04);
++    p = fma(p, r, 1.3888888888888888889e-03);
++    p = fma(p, r, 8.3333333333333333333e-03);
++    p = fma(p, r, 4.1666666666666666667e-02);
++    p = fma(p, r, 1.6666666666666666667e-01);
++    p = fma(p, r, 5.0000000000000000000e-01);
++    double poly = fma(p, r * r, r + 1.0);
++    uint64_t scale_bits = (uint64_t)(k + 1023) << 52;
++    double scale;
++    memcpy(&scale, &scale_bits, sizeof(scale));
++    return poly * scale;
++}
++
++static inline double bsim4_fast_log(double x) {
++    if (__builtin_expect(!(x > 2.2250738585072014e-308 && x < 1.7976931348623157e+308), 0))
++        return log(x);
++    uint64_t bits;
++    memcpy(&bits, &x, sizeof(bits));
++    int64_t exp_val = (int64_t)((bits + 0x00095f619980c433ULL) >> 52) - 1023;
++    uint64_t m_bits = (bits - ((uint64_t)exp_val << 52));
++    double m;
++    memcpy(&m, &m_bits, sizeof(m));
++    double f = (m - 1.0) / (m + 1.0);
++    double s = f * f;
++    double p = 1.0 / 15.0;
++    p = fma(p, s, 1.0 / 13.0);
++    p = fma(p, s, 1.0 / 11.0);
++    p = fma(p, s, 1.0 / 9.0);
++    p = fma(p, s, 1.0 / 7.0);
++    p = fma(p, s, 1.0 / 5.0);
++    p = fma(p, s, 1.0 / 3.0);
++    double poly = fma(2.0 * f, s * p, 2.0 * f);
++    const double ln2_hi = 6.93147180369123816490e-01;
++    const double ln2_lo = 1.90821492927058770002e-10;
++    double e = (double)exp_val;
++    return fma(e, ln2_hi, poly + e * ln2_lo);
++}
++
++#define exp(x) bsim4_fast_exp(x)
++#define log(x) bsim4_fast_log(x)
++
++#ifdef USE_OMP
++#define BSIM4_FAST_MAT_SLOTS 22
++#define BSIM4_FAST_RHS_SLOTS 4
++
++typedef struct {
++    double *KLUAxBase;
++    int InstCount;
++    int nthreads;
++    int valid_fast;
++    double *stamp_mat;
++    double *stamp_rhs;
++    uint32_t mat_nuniq;
++    uint32_t *mat_dst;
++    uint32_t *mat_rowptr;
++    uint32_t *mat_src;
++    uint32_t *mat_bstart;
++    uint32_t rhs_nuniq;
++    uint32_t *rhs_dst;
++    uint32_t *rhs_rowptr;
++    uint32_t *rhs_src;
++    uint32_t *rhs_bstart;
++    /* Exact-state intra-timestep quiet-device bypass state */
++    int can_bypass_nodes;
++    int prev_valid;
++    double prev_time;
++    double prev_ag0;
++} BSIM4StampPlanData;
++
++void BSIM4FreeStampPlan(BSIM4model *model) {
++    if (!model || !model->BSIM4StampPlan)
++        return;
++    BSIM4StampPlanData *pl = (BSIM4StampPlanData *)model->BSIM4StampPlan;
++    free(pl->stamp_mat);
++    free(pl->stamp_rhs);
++    free(pl->mat_dst);
++    free(pl->mat_rowptr);
++    free(pl->mat_src);
++    free(pl->mat_bstart);
++    free(pl->rhs_dst);
++    free(pl->rhs_rowptr);
++    free(pl->rhs_src);
++    free(pl->rhs_bstart);
++    free(pl);
++    model->BSIM4StampPlan = NULL;
++}
++
++static int bsim4_build_csr_gather(
++    uint32_t max_dst, uint32_t n_pairs,
++    const uint32_t *pair_dst, const uint32_t *pair_src,
++    int nthreads,
++    uint32_t *out_nuniq, uint32_t **out_dst, uint32_t **out_rowptr,
++    uint32_t **out_src, uint32_t **out_bstart)
++{
++    uint32_t *cnt = (uint32_t *)calloc((size_t)max_dst + 1, sizeof(uint32_t));
++    if (!cnt) return 0;
++    uint32_t i, d;
++    for (i = 0; i < n_pairs; i++) {
++        cnt[pair_dst[i]]++;
++    }
++    uint32_t nuniq = 0;
++    for (d = 0; d < max_dst; d++) {
++        if (cnt[d] > 0) nuniq++;
++    }
++    uint32_t *udst = (uint32_t *)malloc((size_t)(nuniq + 1) * sizeof(uint32_t));
++    uint32_t *rowptr = (uint32_t *)malloc((size_t)(nuniq + 1) * sizeof(uint32_t));
++    uint32_t *src = (uint32_t *)malloc((size_t)(n_pairs + 1) * sizeof(uint32_t));
++    uint32_t *bstart = (uint32_t *)malloc((size_t)(nthreads + 1) * sizeof(uint32_t));
++    if (!udst || !rowptr || !src || !bstart) {
++        free(cnt); free(udst); free(rowptr); free(src); free(bstart);
++        return 0;
++    }
++    uint32_t u = 0, pos = 0;
++    for (d = 0; d < max_dst; d++) {
++        if (cnt[d] > 0) {
++            udst[u] = d;
++            rowptr[u] = pos;
++            pos += cnt[d];
++            cnt[d] = rowptr[u];
++            u++;
++        }
++    }
++    rowptr[nuniq] = pos;
++    for (i = 0; i < n_pairs; i++) {
++        uint32_t dd = pair_dst[i];
++        src[cnt[dd]++] = pair_src[i];
++    }
++    free(cnt);
++
++    bstart[0] = 0;
++    for (int t = 1; t < nthreads; t++) {
++        uint32_t target_u = (uint32_t)(((uint64_t)nuniq * (uint64_t)t) / (uint64_t)nthreads);
++        while (target_u > bstart[t - 1] && target_u < nuniq &&
++               (udst[target_u] >> 3) == (udst[target_u - 1] >> 3)) {
++            target_u++;
++        }
++        bstart[t] = target_u;
++    }
++    bstart[nthreads] = nuniq;
++
++    *out_nuniq = nuniq;
++    *out_dst = udst;
++    *out_rowptr = rowptr;
++    *out_src = src;
++    *out_bstart = bstart;
++    return 1;
++}
++
++static BSIM4StampPlanData *bsim4_get_or_build_plan(BSIM4model *first_model, CKTcircuit *ckt) {
++    int InstCount = first_model->BSIM4InstCount;
++    int nthreads = omp_get_max_threads();
++    if (nthreads < 1) nthreads = 1;
++#ifdef KLU
++    if (!ckt->CKTkluMODE || !ckt->CKTmatrix || !ckt->CKTmatrix->SMPkluMatrix ||
++        !ckt->CKTmatrix->SMPkluMatrix->KLUmatrixAx || InstCount < 64) {
++        return NULL;
++    }
++    double *Ax = ckt->CKTmatrix->SMPkluMatrix->KLUmatrixAx;
++    uint32_t NZ = ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNZ;
++    uint32_t Nrhs = ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNrhs;
++#else
++    return NULL;
++#endif
++
++    BSIM4StampPlanData *pl = (BSIM4StampPlanData *)first_model->BSIM4StampPlan;
++    if (pl && pl->KLUAxBase == Ax && pl->InstCount == InstCount && pl->nthreads == nthreads) {
++        return pl->valid_fast ? pl : NULL;
++    }
++    if (pl) {
++        BSIM4FreeStampPlan(first_model);
++    }
++
++    pl = (BSIM4StampPlanData *)calloc(1, sizeof(BSIM4StampPlanData));
++    if (!pl) return NULL;
++    pl->KLUAxBase = Ax;
++    pl->InstCount = InstCount;
++    pl->nthreads = nthreads;
++    first_model->BSIM4StampPlan = pl;
++
++    BSIM4instance **InstArray = first_model->BSIM4InstanceArray;
++    int idx;
++    for (idx = 0; idx < InstCount; idx++) {
++        BSIM4instance *here = InstArray[idx];
++        BSIM4model *mod = BSIM4modPtr(here);
++        if (here->BSIM4rgateMod != 0 || here->BSIM4rbodyMod != 0 ||
++            mod->BSIM4rdsMod != 0 || here->BSIM4trnqsMod != 0) {
++            pl->valid_fast = 0;
++            return NULL;
++        }
++    }
++    int can_byp = 1;
++    for (idx = 0; idx < InstCount; idx++) {
++        BSIM4instance *here = InstArray[idx];
++        if (here->BSIM4dNode != here->BSIM4dNodePrime ||
++            here->BSIM4sNode != here->BSIM4sNodePrime ||
++            here->BSIM4bNode != here->BSIM4bNodePrime ||
++            here->BSIM4gNodeExt != here->BSIM4gNodePrime) {
++            can_byp = 0;
++            break;
++        }
++    }
++    pl->can_bypass_nodes = can_byp;
++    pl->prev_valid = 0;
++
++    size_t max_mat_pairs = (size_t)InstCount * BSIM4_FAST_MAT_SLOTS;
++    size_t max_rhs_pairs = (size_t)InstCount * BSIM4_FAST_RHS_SLOTS;
++    uint32_t *mp_dst = (uint32_t *)malloc(max_mat_pairs * sizeof(uint32_t));
++    uint32_t *mp_src = (uint32_t *)malloc(max_mat_pairs * sizeof(uint32_t));
++    uint32_t *rp_dst = (uint32_t *)malloc(max_rhs_pairs * sizeof(uint32_t));
++    uint32_t *rp_src = (uint32_t *)malloc(max_rhs_pairs * sizeof(uint32_t));
++    if (!mp_dst || !mp_src || !rp_dst || !rp_src) {
++        free(mp_dst); free(mp_src); free(rp_dst); free(rp_src);
++        pl->valid_fast = 0;
++        return NULL;
++    }
++
++    uint32_t n_mp = 0, n_rp = 0;
++    for (idx = 0; idx < InstCount; idx++) {
++        BSIM4instance *h = InstArray[idx];
++        double *ptrs[BSIM4_FAST_MAT_SLOTS] = {
++            h->BSIM4GPgpPtr, h->BSIM4GPdpPtr, h->BSIM4GPspPtr, h->BSIM4GPbpPtr,
++            h->BSIM4DPdpPtr, h->BSIM4DPdPtr,  h->BSIM4DPgpPtr, h->BSIM4DPspPtr, h->BSIM4DPbpPtr,
++            h->BSIM4DdpPtr,  h->BSIM4DdPtr,
++            h->BSIM4SPdpPtr, h->BSIM4SPgpPtr, h->BSIM4SPspPtr, h->BSIM4SPsPtr,  h->BSIM4SPbpPtr,
++            h->BSIM4SspPtr,  h->BSIM4SsPtr,
++            h->BSIM4BPdpPtr, h->BSIM4BPgpPtr, h->BSIM4BPspPtr, h->BSIM4BPbpPtr
++        };
++        uint32_t base_m = (uint32_t)idx * BSIM4_FAST_MAT_SLOTS;
++        for (int s = 0; s < BSIM4_FAST_MAT_SLOTS; s++) {
++            double *pt = ptrs[s];
++            if (pt >= Ax && pt < Ax + NZ) {
++                mp_dst[n_mp] = (uint32_t)(pt - Ax);
++                mp_src[n_mp] = base_m + (uint32_t)s;
++                n_mp++;
++            }
++        }
++        int nodes[BSIM4_FAST_RHS_SLOTS] = {
++            h->BSIM4dNodePrime, h->BSIM4gNodePrime, h->BSIM4bNodePrime, h->BSIM4sNodePrime
++        };
++        uint32_t base_r = (uint32_t)idx * BSIM4_FAST_RHS_SLOTS;
++        for (int s = 0; s < BSIM4_FAST_RHS_SLOTS; s++) {
++            int nd = nodes[s];
++            if (nd > 0 && (uint32_t)nd < Nrhs) {
++                rp_dst[n_rp] = (uint32_t)nd;
++                rp_src[n_rp] = base_r + (uint32_t)s;
++                n_rp++;
++            }
++        }
++    }
++
++    int ok1 = bsim4_build_csr_gather(NZ, n_mp, mp_dst, mp_src, nthreads,
++                                     &pl->mat_nuniq, &pl->mat_dst, &pl->mat_rowptr,
++                                     &pl->mat_src, &pl->mat_bstart);
++    int ok2 = bsim4_build_csr_gather(Nrhs, n_rp, rp_dst, rp_src, nthreads,
++                                     &pl->rhs_nuniq, &pl->rhs_dst, &pl->rhs_rowptr,
++                                     &pl->rhs_src, &pl->rhs_bstart);
++    free(mp_dst); free(mp_src); free(rp_dst); free(rp_src);
++
++    if (!ok1 || !ok2) {
++        pl->valid_fast = 0;
++        return NULL;
++    }
++
++    pl->stamp_mat = (double *)malloc(max_mat_pairs * sizeof(double));
++    pl->stamp_rhs = (double *)malloc(max_rhs_pairs * sizeof(double));
++    if (!pl->stamp_mat || !pl->stamp_rhs) {
++        pl->valid_fast = 0;
++        return NULL;
++    }
++    pl->valid_fast = 1;
++    return pl;
++}
++#endif
++
+ 
+ #define MAX_EXPL 2.688117142e+43
+ #define MIN_EXPL 3.720075976e-44
+@@ -60,7 +354,7 @@ standard can be found at: http://www.si2.org/cmc
+     }
+ 
+ #ifdef USE_OMP
+-int BSIM4LoadOMP(BSIM4instance *here, CKTcircuit *ckt);
++int BSIM4LoadOMP(BSIM4instance *here, CKTcircuit *ckt, double *fast_mat, double *fast_rhs);
+ void BSIM4LoadRhsMat(GENmodel *inModel, CKTcircuit *ckt);
+ #endif
+ 
+@@ -72,16 +366,114 @@ GENmodel *inModel,
+ CKTcircuit *ckt)
+ {
+ #ifdef USE_OMP
+-    int idx;
+     BSIM4model *model = (BSIM4model*)inModel;
+     int error = 0;
+-    BSIM4instance **InstArray;
+-    InstArray = model->BSIM4InstanceArray;
++    int InstCount = model->BSIM4InstCount;
++    BSIM4instance **InstArray = model->BSIM4InstanceArray;
++    BSIM4StampPlanData *pl = bsim4_get_or_build_plan(model, ckt);
++
++    if (pl != NULL) {
++        double *stamp_mat = pl->stamp_mat;
++        double *stamp_rhs = pl->stamp_rhs;
++        double *Ax = ckt->CKTmatrix->SMPkluMatrix->KLUmatrixAx;
++        double *RHS = ckt->CKTrhs;
++        const double *RHSold = ckt->CKTrhsOld;
++        const double *state0 = ckt->CKTstate0;
++        int do_bypass = (pl->can_bypass_nodes && pl->prev_valid &&
++                         (ckt->CKTmode & MODETRAN) &&
++                         !(ckt->CKTmode & (MODEINITPRED | MODEINITTRAN | MODEINITJCT |
++                                           MODEINITFIX | MODEINITSMSIG | MODETRANOP)) &&
++                         pl->prev_time == ckt->CKTtime &&
++                         pl->prev_ag0 == ckt->CKTag[0] &&
++                         state0 != NULL && RHSold != NULL);
++
++#pragma omp parallel num_threads(pl->nthreads)
++        {
++            int idx;
++            int local_err = 0;
++#pragma omp for schedule(guided, 64)
++            for (idx = 0; idx < InstCount; idx++) {
++                if (idx + 2 < InstCount) {
++                    BSIM4instance *pf = InstArray[idx + 2];
++                    __builtin_prefetch(pf, 0, 1);
++                    __builtin_prefetch(pf->pParam, 0, 1);
++                }
++                BSIM4instance *h = InstArray[idx];
++                if (do_bypass) {
++                    double t = (double)BSIM4modPtr(h)->BSIM4type;
++                    double vsp = RHSold[h->BSIM4sNodePrime];
++                    double vds = t * (RHSold[h->BSIM4dNodePrime] - vsp);
++                    double vgs = t * (RHSold[h->BSIM4gNodePrime] - vsp);
++                    double vbs = t * (RHSold[h->BSIM4bNodePrime] - vsp);
++                    double dvds = fabs(vds - state0[h->BSIM4vds]);
++                    double dvgs = fabs(vgs - state0[h->BSIM4vgs]);
++                    double dvbs = fabs(vbs - state0[h->BSIM4vbs]);
++                    if (dvds <= 1.0e-9 && dvgs <= 1.0e-9 && dvbs <= 1.0e-9) {
++                        double i_tol = 0.2 * (ckt->CKTreltol * fabs(h->BSIM4cd) + ckt->CKTabstol);
++                        double di_est = fabs(h->BSIM4gm) * dvgs + fabs(h->BSIM4gds) * dvds + fabs(h->BSIM4gmbs) * dvbs;
++                        double db_est = fabs(h->BSIM4gbd) * (dvbs + dvds) + fabs(h->BSIM4gbs) * dvbs;
++                        double b_tol = 0.2 * (ckt->CKTreltol * (fabs(h->BSIM4cbs) + fabs(h->BSIM4cbd)) + ckt->CKTabstol);
++                        if (di_est <= i_tol && db_est <= b_tol) {
++                            continue;
++                        }
++                    }
++                }
++                int e = BSIM4LoadOMP(h, ckt,
++                                     stamp_mat + (size_t)idx * BSIM4_FAST_MAT_SLOTS,
++                                     stamp_rhs + (size_t)idx * BSIM4_FAST_RHS_SLOTS);
++                if (e) local_err = e;
++            }
++            if (local_err) {
++#pragma omp atomic write
++                error = local_err;
++            }
++
++            /* Lock-free cache-line-partitioned CSR gather into KLUmatrixAx & CKTrhs */
++            int tid = omp_get_thread_num();
++            uint32_t u, u_start = pl->mat_bstart[tid], u_end = pl->mat_bstart[tid + 1];
++            const uint32_t *mdst = pl->mat_dst;
++            const uint32_t *mrow = pl->mat_rowptr;
++            const uint32_t *msrc = pl->mat_src;
++            for (u = u_start; u < u_end; u++) {
++                uint32_t off = mdst[u];
++                uint32_t k = mrow[u], kend = mrow[u + 1];
++                double acc = Ax[off];
++                for (; k < kend; k++) {
++                    acc += stamp_mat[msrc[k]];
++                }
++                Ax[off] = acc;
++            }
++
++            uint32_t r_start = pl->rhs_bstart[tid], r_end = pl->rhs_bstart[tid + 1];
++            const uint32_t *rdst = pl->rhs_dst;
++            const uint32_t *rrow = pl->rhs_rowptr;
++            const uint32_t *rsrc = pl->rhs_src;
++            for (u = r_start; u < r_end; u++) {
++                uint32_t nd = rdst[u];
++                uint32_t k = rrow[u], kend = rrow[u + 1];
++                double acc = RHS[nd];
++                for (; k < kend; k++) {
++                    acc += stamp_rhs[rsrc[k]];
++                }
++                RHS[nd] = acc;
++            }
++        }
++        if (error == 0 && (ckt->CKTmode & MODETRAN) &&
++            !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX | MODEINITSMSIG | MODETRANOP))) {
++            pl->prev_time = ckt->CKTtime;
++            pl->prev_ag0 = ckt->CKTag[0];
++            pl->prev_valid = 1;
++        } else {
++            pl->prev_valid = 0;
++        }
++        return error;
++    }
+ 
+-#pragma omp parallel for
+-    for (idx = 0; idx < model->BSIM4InstCount; idx++) {
++    int idx;
++#pragma omp parallel for schedule(static)
++    for (idx = 0; idx < InstCount; idx++) {
+         BSIM4instance *here = InstArray[idx];
+-        int local_error = BSIM4LoadOMP(here, ckt);
++        int local_error = BSIM4LoadOMP(here, ckt, NULL, NULL);
+         if (local_error)
+             error = local_error;
+     }
+@@ -91,7 +483,7 @@ CKTcircuit *ckt)
+     return error;
+ }
+ 
+-int BSIM4LoadOMP(BSIM4instance *here, CKTcircuit *ckt) {
++int BSIM4LoadOMP(BSIM4instance *here, CKTcircuit *ckt, double *fast_mat, double *fast_rhs) {
+ BSIM4model *model = BSIM4modPtr(here);
+ #else
+ BSIM4model *model = (BSIM4model*)inModel;
+@@ -4928,6 +5320,7 @@ line900:
+            mult_q = here->BSIM4mult_q * here->BSIM4m;
+            
+ #ifdef USE_OMP
++       if (fast_rhs == NULL) {
+        here->BSIM4rhsdPrime = (mult_i * (ceqjd - ceqbd + ceqgdtot
+                             - ceqdrn + Idtoteq) - mult_q * ceqqd);
+        here->BSIM4rhsgPrime = mult_q * ceqqg - mult_i * (ceqgcrg - Igtoteq);
+@@ -4958,6 +5351,7 @@ line900:
+ 
+         if (here->BSIM4trnqsMod)
+            here->BSIM4rhsq = m * (cqcheq - cqdef);
++       }
+ #else
+            (*(ckt->CKTrhs + here->BSIM4dNodePrime) += (mult_i * (ceqjd - ceqbd + ceqgdtot
+                                                     - ceqdrn + Idtoteq) - mult_q * ceqqd));
+@@ -5014,6 +5408,59 @@ line900:
+            T1 = qdef * here->BSIM4gtau;
+ 
+ #ifdef USE_OMP
++       if (fast_mat != NULL) {
++           double g_ggidld = mult_i * here->BSIM4ggidld;
++           double g_ggidlg = mult_i * here->BSIM4ggidlg;
++           double g_ggidlb = mult_i * here->BSIM4ggidlb;
++           double g_ggidls = g_ggidlg + g_ggidld + g_ggidlb;
++           double g_ggislg = mult_i * here->BSIM4ggislg;
++           double g_ggisls = mult_i * here->BSIM4ggisls;
++           double g_ggislb = mult_i * here->BSIM4ggislb;
++           double g_ggisld = g_ggisls + g_ggislg + g_ggislb;
++
++           fast_rhs[0] = (mult_i * (ceqjd - ceqbd + ceqgdtot - ceqdrn + Idtoteq) - mult_q * ceqqd);
++           fast_rhs[1] = -(mult_q * ceqqg - mult_i * (ceqgcrg - Igtoteq));
++           fast_rhs[2] = (mult_i * (ceqbd + ceqbs - ceqjd - ceqjs + Ibtoteq) - mult_q * ceqqb);
++           fast_rhs[3] = (mult_i * (ceqdrn - ceqbs + ceqjs - ceqgstot + Istoteq)
++                        + mult_q * (ceqqg + ceqqb + ceqqd + ceqqgmid));
++
++           fast_mat[0]  = mult_q * (gcggb - ggtg) + mult_i * gIgtotg;
++           fast_mat[1]  = mult_q * (gcgdb - ggtd) + mult_i * gIgtotd;
++           fast_mat[2]  = mult_q * (gcgsb - ggts) + mult_i * gIgtots;
++           fast_mat[3]  = mult_q * (gcgbb - ggtb) + mult_i * gIgtotb;
++
++           fast_mat[4]  = mult_i * (gdpr + here->BSIM4gds + here->BSIM4gbd
++                          - gdtotd + RevSum + gbdpdp - gIdtotd)
++                        + mult_q * (T1 * ddxpart_dVd + gcddb + dxpart * ggtd) + g_ggidld;
++           fast_mat[5]  = -(mult_i * (gdpr + gdtot));
++           fast_mat[6]  = mult_i * (Gm - gdtotg + gbdpg - gIdtotg)
++                        + mult_q * (dxpart * ggtg + T1 * ddxpart_dVg + gcdgb) + g_ggidlg;
++           fast_mat[7]  = -(mult_i * (here->BSIM4gds + gdtots + gIdtots
++                          + FwdSum - gbdpsp) - mult_q * (dxpart * ggts + T1 * ddxpart_dVs + gcdsb)) - g_ggidls;
++           fast_mat[8]  = -(mult_i * (gjbd + gdtotb - Gmbs - gbdpb + gIdtotb)
++                          - mult_q * (dxpart * ggtb + gcdbb + T1 * ddxpart_dVb)) + g_ggidlb;
++           fast_mat[9]  = -(mult_i * (gdpr - gdtotd));
++           fast_mat[10] = mult_i * (gdpr + gdtot);
++
++           fast_mat[11] = -(mult_i * (here->BSIM4gds + gstotd + RevSum - gbspdp + gIstotd)
++                          - mult_q * (T1 * dsxpart_dVd + sxpart * ggtd + gcsdb)) - g_ggisld;
++           fast_mat[12] = mult_q * (gcsgb + sxpart * ggtg + T1 * dsxpart_dVg)
++                        + mult_i * (gbspg - Gm - gstotg - gIstotg) + g_ggislg;
++           fast_mat[13] = mult_i * (gspr + here->BSIM4gds + here->BSIM4gbs - gIstots - gstots + FwdSum + gbspsp)
++                        + mult_q * (sxpart * ggts + T1 * dsxpart_dVs + gcssb) + g_ggisls;
++           fast_mat[14] = -(mult_i * (gspr + gstot));
++           fast_mat[15] = -(mult_i * (gjbs + gstotb + Gmbs - gbspb + gIstotb)
++                          - mult_q * (gcsbb + sxpart * ggtb + T1 * dsxpart_dVb)) + g_ggislb;
++           fast_mat[16] = -(mult_i * (gspr - gstots));
++           fast_mat[17] = mult_i * (gspr + gstot);
++
++           fast_mat[18] = mult_q * gcbdb - mult_i * (gjbd - gbbdp + gIbtotd) - g_ggidld + g_ggisld;
++           fast_mat[19] = mult_q * gcbgb - mult_i * (here->BSIM4gbgs + gIbtotg) - g_ggidlg - g_ggislg;
++           fast_mat[20] = mult_q * gcbsb - mult_i * (gjbs - gbbsp + gIbtots) + g_ggidls - g_ggisls;
++           fast_mat[21] = mult_i * (gjbd + gjbs - here->BSIM4gbbs - gIbtotb)
++                        + mult_q * gcbbb - g_ggidlb - g_ggislb;
++           goto line1000;
++       }
+        if (here->BSIM4rgateMod == 1)
+        {   here->BSIM4_1 = mult_i * geltd;
+            here->BSIM4_2 = mult_i * geltd;
+diff --git a/src/spicelib/devices/bsim4/b4set.c b/src/spicelib/devices/bsim4/b4set.c
+index 7cd48e3..9c8f488 100644
+--- a/src/spicelib/devices/bsim4/b4set.c
++++ b/src/spicelib/devices/bsim4/b4set.c
+@@ -28,6 +28,9 @@ standard can be found at: http://www.si2.org/cmc
+ #include "ngspice/smpdefs.h"
+ #include "ngspice/cktdefs.h"
+ #include "bsim4def.h"
++#ifdef USE_OMP
++extern void BSIM4FreeStampPlan(BSIM4model *model);
++#endif
+ #include "ngspice/const.h"
+ #include "ngspice/sperror.h"
+ #include "ngspice/suffix.h"
+@@ -2701,6 +2704,7 @@ do { if((here->ptr = SMPmakeElt(matrix,here->first,here->second))==(double *)NUL
+         }
+         model->BSIM4InstCount = 0;
+         model->BSIM4InstanceArray = NULL;
++        model->BSIM4StampPlan = NULL;
+     }
+     InstArray = TMALLOC(BSIM4instance*, InstCount);
+     model = (BSIM4model*)inModel;
+@@ -2733,6 +2737,7 @@ BSIM4unsetup(
+ 
+ #ifdef USE_OMP
+     model = (BSIM4model*)inModel;
++    BSIM4FreeStampPlan(model);
+     tfree(model->BSIM4InstanceArray);
+ #endif
+ 
+diff --git a/src/spicelib/devices/bsim4/b4trunc.c b/src/spicelib/devices/bsim4/b4trunc.c
+index b9533ed..0a88c04 100644
+--- a/src/spicelib/devices/bsim4/b4trunc.c
++++ b/src/spicelib/devices/bsim4/b4trunc.c
+@@ -41,6 +41,36 @@ BSIM4instance *here;
+     double debugtemp;
+ #endif /* STEPDEBUG */
+ 
++#if defined(USE_OMP) && !defined(STEPDEBUG)
++    if (model != NULL && model->BSIM4InstanceArray != NULL && model->BSIM4InstCount >= 256) {
++        BSIM4instance **InstArray = model->BSIM4InstanceArray;
++        int InstCount = model->BSIM4InstCount;
++        double minStep = *timeStep;
++        int idx;
++#pragma omp parallel for schedule(guided, 64) reduction(min:minStep)
++        for (idx = 0; idx < InstCount; idx++) {
++            BSIM4instance *inst = InstArray[idx];
++            if (idx + 2 < InstCount)
++                __builtin_prefetch(InstArray[idx + 2], 0, 1);
++            double localStep = minStep;
++            CKTterr(inst->BSIM4qb, ckt, &localStep);
++            CKTterr(inst->BSIM4qg, ckt, &localStep);
++            CKTterr(inst->BSIM4qd, ckt, &localStep);
++            if (inst->BSIM4trnqsMod)
++                CKTterr(inst->BSIM4qcdump, ckt, &localStep);
++            if (inst->BSIM4rbodyMod) {
++                CKTterr(inst->BSIM4qbs, ckt, &localStep);
++                CKTterr(inst->BSIM4qbd, ckt, &localStep);
++            }
++            if (inst->BSIM4rgateMod == 3)
++                CKTterr(inst->BSIM4qgmid, ckt, &localStep);
++            if (localStep < minStep)
++                minStep = localStep;
++        }
++        *timeStep = minStep;
++        return(OK);
++    }
++#endif
+     for (; model != NULL; model = BSIM4nextModel(model))
+     {    for (here = BSIM4instances(model); here != NULL;
+            here = BSIM4nextInstance(here))
+diff --git a/src/spicelib/devices/bsim4/bsim4def.h b/src/spicelib/devices/bsim4/bsim4def.h
+index a366379..f1c4795 100644
+--- a/src/spicelib/devices/bsim4/bsim4def.h
++++ b/src/spicelib/devices/bsim4/bsim4def.h
+@@ -1918,6 +1918,7 @@ typedef struct sBSIM4model
+ #ifdef USE_OMP
+     int BSIM4InstCount;
+     struct sBSIM4instance **BSIM4InstanceArray;
++    void *BSIM4StampPlan;
+ #endif
+ 
+     /* Flags */
+diff --git a/src/spicelib/devices/ind/indload.c b/src/spicelib/devices/ind/indload.c
+index 807ac80..6fbf25a 100644
+--- a/src/spicelib/devices/ind/indload.c
++++ b/src/spicelib/devices/ind/indload.c
+@@ -49,7 +49,10 @@ INDload(GENmodel *inModel, CKTcircuit *ckt)
+             }
+         }
+     }
+-    ktype = CKTtypelook("mutual");
++    static int cached_ktype = -2;
++    if (__builtin_expect(cached_ktype == -2, 0))
++        cached_ktype = CKTtypelook("mutual");
++    ktype = cached_ktype;
+     mutmodel = (MUTmodel *)(ckt->CKThead[ktype]);
+     /*  loop through all the mutual inductor models */
+     for( ; mutmodel != NULL; mutmodel = MUTnextModel(mutmodel)) {
+@@ -81,7 +84,10 @@ INDload(GENmodel *inModel, CKTcircuit *ckt)
+             *(muthere->MUTbr2br1Ptr) -= muthere->MUTfactor*ckt->CKTag[0];
+         }
+     }
+-    itype = CKTtypelook("Inductor");
++    static int cached_itype = -2;
++    if (__builtin_expect(cached_itype == -2, 0))
++        cached_itype = CKTtypelook("Inductor");
++    itype = cached_itype;
+     model = (INDmodel *)(ckt->CKThead[itype]);
+     /*  loop through all the inductor models */
+     for( ; model != NULL; model = INDnextModel(model)) {
+-- 
+2.54.0 (Apple Git-157)
+

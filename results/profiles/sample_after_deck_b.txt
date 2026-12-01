@@ -1,0 +1,15 @@
+Sort by top of stack, same collapsed (when >= 5):
+        klu_solve  (in ngspice)        415
+        klu_refactor  (in ngspice)        364
+        RESload  (in ngspice)        247
+        CKTterr  (in ngspice)        146
+        NIintegrate  (in ngspice)        72
+        CAPload  (in ngspice)        67
+        SMPkluTryChordSolve  (in ngspice)        65
+        NIconvTest  (in ngspice)        41
+        AddRealValueToVector  (in ngspice)        20
+        _platform_memmove  (in libsystem_platform.dylib)        15
+        OUTpData  (in ngspice)        14
+        klu_kernel  (in ngspice)        13
+        NIiter  (in ngspice)        8
+        DYLD-STUB$$memcpy  (in ngspice)        7

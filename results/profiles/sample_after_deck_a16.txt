@@ -1,0 +1,28 @@
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        5445
+        BSIM4LoadOMP  (in ngspice)        2733
+        BSIM4load.omp_outlined  (in ngspice)        226
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        205
+        BSIM4convTestInst  (in ngspice)        186
+        CKTterr  (in ngspice)        162
+        NIintegrate  (in ngspice)        93
+        klu_refactor  (in ngspice)        74
+        klu_solve  (in ngspice)        55
+        BSIM4jctCapStd  (in ngspice)        51
+        DEVfetlim  (in ngspice)        48
+        DEVlimvds  (in ngspice)        43
+        _platform_memmove  (in libsystem_platform.dylib)        39
+        log  (in libsystem_m.dylib)        35
+        bsim4_fast_exp  (in ngspice)        33
+        exp  (in libsystem_m.dylib)        28
+        __psynch_mutexwait  (in libsystem_kernel.dylib)        17
+        CAPload  (in ngspice)        16
+        NIconvTest  (in ngspice)        8
+        mach_absolute_time  (in libsystem_kernel.dylib)        7
+        AddRealValueToVector  (in ngspice)        6
+        __psynch_mutexdrop  (in libsystem_kernel.dylib)        6
+        BSIM4trunc.omp_outlined  (in ngspice)        5
+        DYLD-STUB$$exp  (in ngspice)        5
+        OUTpData  (in ngspice)        5
+        __kmp_dispatch_next_algorithm<int>(int, dispatch_private_info_template<int>*, dispatch_shared_info_template<int> volatile*, int*, int*, int*, traits_t<int>::signed_t*, int, int)  (in libomp.dylib)        5
+        kmp_flag_64<false, true>::wait(kmp_info*, int, void*)  (in libomp.dylib)        5

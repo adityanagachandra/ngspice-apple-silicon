@@ -1,0 +1,15 @@
+Sort by top of stack, same collapsed (when >= 5):
+        klu_refactor  (in ngspice)        3375
+        CKTterr  (in ngspice)        86
+        klu_lsolve  (in ngspice)        69
+        klu_usolve  (in ngspice)        64
+        RESload  (in ngspice)        51
+        CAPload  (in ngspice)        43
+        _platform_memmove  (in libsystem_platform.dylib)        17
+        klu_scale  (in ngspice)        17
+        AddRealValueToVector  (in ngspice)        15
+        NIintegrate  (in ngspice)        14
+        NIconvTest  (in ngspice)        6
+        CAPtrunc  (in ngspice)        5
+        OUTpData  (in ngspice)        5
+        SMPsolve  (in ngspice)        5

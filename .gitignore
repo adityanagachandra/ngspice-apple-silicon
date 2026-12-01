@@ -1,0 +1,7 @@
+work/
+.venv/
+*.dat
+*.cir
+.DS_Store
+__pycache__/
+*.pyc

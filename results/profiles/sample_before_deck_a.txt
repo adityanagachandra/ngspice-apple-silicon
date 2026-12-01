@@ -1,0 +1,25 @@
+Sort by top of stack, same collapsed (when >= 5):
+        BSIM4LoadOMP  (in ngspice)        2318
+        __psynch_cvwait  (in libsystem_kernel.dylib)        1749
+        BSIM4LoadRhsMat  (in ngspice)        1048
+        exp  (in libsystem_m.dylib)        506
+        CKTterr  (in ngspice)        237
+        BSIM4convTest  (in ngspice)        208
+        log  (in libsystem_m.dylib)        183
+        NIintegrate  (in ngspice)        122
+        DEVfetlim  (in ngspice)        98
+        DEVlimvds  (in ngspice)        75
+        BSIM4jctCapStd  (in ngspice)        59
+        DYLD-STUB$$exp  (in ngspice)        57
+        _platform_memmove  (in libsystem_platform.dylib)        53
+        klu_refactor  (in ngspice)        45
+        DYLD-STUB$$log  (in ngspice)        30
+        klu_usolve  (in ngspice)        19
+        klu_scale  (in ngspice)        17
+        klu_lsolve  (in ngspice)        15
+        CAPload  (in ngspice)        14
+        klu_solve  (in ngspice)        14
+        AddRealValueToVector  (in ngspice)        12
+        DEVpnjlim  (in ngspice)        8
+        NIconvTest  (in ngspice)        5
+        _pthread_cond_wait  (in libsystem_pthread.dylib)        5
